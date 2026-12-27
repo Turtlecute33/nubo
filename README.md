@@ -119,7 +119,7 @@ run on GrapheneOS. "Nubo" is the Esperanto word for "cloud".
 
 ## Download
 
-Get the APK from [Releases](https://github.com/Turtlecute33/nubo/releases). Nubo is new software.
+Get the APK from [Releases](https://github.com/Turtlecute33/nubo/releases).
 Report problems in [Issues](https://github.com/Turtlecute33/nubo/issues).
 
 Before you install, check the signing certificate. Its SHA-256 fingerprint is:
