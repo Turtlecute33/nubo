@@ -87,11 +87,15 @@ class ChatsModel(private val app: NuboApp, private val scope: CoroutineScope) {
         private set
 
     fun refresh() {
-        scope.launch { load() }
+        scope.launch {
+            refreshing = true
+            load()
+            refreshing = false
+        }
     }
 
+    /** With no indicator: the checks for news run each few seconds. */
     suspend fun load() {
-        refreshing = true
         error = null
         try {
             list = app.chats.conversations()
@@ -100,7 +104,6 @@ class ChatsModel(private val app: NuboApp, private val scope: CoroutineScope) {
         } catch (e: Exception) {
             error = userText(e)
         }
-        refreshing = false
     }
 }
 
@@ -255,7 +258,7 @@ internal fun ChatMenu(c: Conversation, onGone: () -> Unit = {}, close: () -> Uni
         }
     }
     if (renaming) {
-        NameDialog("Rename chat", c.name, "Rename", { n -> app.act { chats.rename(c, n) } }, { renaming = false; close() }, valid = { it.isNotEmpty() && it.length <= 255 })
+        NameDialog("Rename chat", c.name, "Rename", { n -> app.act { chats.rename(c, n) } }, { renaming = false; close() }, problem = { if (it.length in 1..255) null else "" })
     }
     if (removing) {
         ConfirmDialog(

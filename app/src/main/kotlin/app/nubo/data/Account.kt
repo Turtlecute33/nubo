@@ -8,6 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 sealed interface AccountState {
@@ -79,6 +81,17 @@ class Account(
         onLogout()
     }
 
-    /** The server refused the key (expired or revoked): the same as a logout. */
-    suspend fun ended() = logout()
+    /**
+     * A server answer says that the session ended. When the server refuses the key itself ([Api.keyRefused]: expired or
+     * revoked), the same as a logout. Returns true then.
+     */
+    suspend fun ended(): Boolean = ending.withLock {
+        val key = api.key ?: return false
+        if (!api.keyRefused() || api.key != key) return false
+        logout()
+        true
+    }
+
+    /** Many calls can fail at the same time: one check, one logout, one message. */
+    private val ending = Mutex()
 }

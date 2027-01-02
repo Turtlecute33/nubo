@@ -13,6 +13,7 @@ import androidx.compose.runtime.setValue
 import app.nubo.NuboApp
 import app.nubo.drive.Item
 import app.nubo.media.ChunkReader
+import app.nubo.ui.components.userText
 
 /**
  * The platform MediaPlayer over a [ChunkReader]: the player asks for byte ranges, the reader fetches and
@@ -22,7 +23,8 @@ import app.nubo.media.ChunkReader
  */
 @Stable
 internal class Player(app: NuboApp, item: Item, video: Boolean, private val startAt: Int = 0) {
-    private val source = ChunkReader(app.content, item).dataSource()
+    private val reader = ChunkReader(app.content, item)
+    private val source = reader.dataSource()
     private val audio = app.getSystemService(AudioManager::class.java)
     private var mp: MediaPlayer? = MediaPlayer()
     private var preparing = false
@@ -59,6 +61,7 @@ internal class Player(app: NuboApp, item: Item, video: Boolean, private val star
     init {
         mp?.apply {
             setAudioAttributes(attributes)
+            if (video) setScreenOnWhilePlaying(true)
             setOnPreparedListener {
                 preparing = false
                 prepared = true
@@ -87,7 +90,8 @@ internal class Player(app: NuboApp, item: Item, video: Boolean, private val star
             setOnErrorListener { _, _, _ ->
                 preparing = false
                 playing = false
-                error = "This file cannot be played here."
+                // The player hides a failed read (the network) in its own error.
+                error = reader.error?.let(::userText) ?: "This file cannot be played here."
                 audio.abandonAudioFocusRequest(focus)
                 true
             }

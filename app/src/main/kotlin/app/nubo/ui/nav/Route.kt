@@ -21,7 +21,9 @@ sealed interface Route {
         override fun toString() = "Folder($listing)"
     }
 
-    data object Search : Route
+
+    /** A search. [id]: its text and results in [app.nubo.ui.search.SearchEntries]; no search text goes into the saved state. */
+    data class Search(val id: Long) : Route
     data object Notes : Route
 
     /** A note editor. Only the ID: no title goes into the saved state. */

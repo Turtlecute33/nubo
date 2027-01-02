@@ -4,10 +4,10 @@ import android.util.JsonReader
 import app.nubo.api.eachObject
 import app.nubo.api.optText
 import app.nubo.crypto.DataKey
+import app.nubo.net.Transport
 import app.nubo.util.Parallel
 import kotlinx.coroutines.coroutineScope
 import org.json.JSONObject
-import java.io.IOException
 
 /**
  * Turns server entries into [Item]s (research F-LIST). [decrypt] opens the metadata: the account keys for own
@@ -93,7 +93,7 @@ object Decode {
             }
             var batch = ArrayList<JSONObject>(BATCH)
             r.eachObject {
-                if (++count > MAX_TREE) throw IOException("This folder has too many items")
+                if (++count > MAX_TREE) throw Transport.TooLarge("This folder has too many items")
                 batch += it
                 if (batch.size == BATCH) {
                     part.add(batch)

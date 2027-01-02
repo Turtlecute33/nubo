@@ -33,7 +33,7 @@ fun RouteContent(route: Route, isRoot: Boolean = false) {
         Route.Photos -> PhotosScreen()
         Route.Me -> MeScreen()
         is Route.Folder -> FolderScreen(route.listing, route.title)
-        Route.Search -> SearchScreen()
+        is Route.Search -> SearchScreen(route.id)
         Route.Notes -> NotesScreen(isRoot)
         is Route.Note -> NoteScreen(route.uuid)
         Route.Chats -> ChatsScreen(isRoot)

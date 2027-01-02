@@ -1,8 +1,6 @@
 package app.nubo.ui.chat
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -11,21 +9,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,54 +35,17 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.nubo.NuboApp
 import app.nubo.app
 import app.nubo.chat.Contact
-import app.nubo.chat.ContactRequest
 import app.nubo.ui.Icons
 import app.nubo.ui.act
 import app.nubo.ui.components.EmptyState
 import app.nubo.ui.components.ErrorState
 import app.nubo.ui.components.IconAction
 import app.nubo.ui.components.LoadingBox
-import app.nubo.ui.components.NameDialog
 import app.nubo.ui.components.SectionHeader
-import app.nubo.ui.components.userText
 import app.nubo.ui.nav.LocalNav
 import app.nubo.ui.nav.Route
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.launch
-
-@Stable
-class ContactsModel(private val app: NuboApp, private val scope: CoroutineScope) {
-    var contacts by mutableStateOf<List<Contact>?>(null)
-        private set
-    var requests by mutableStateOf<List<ContactRequest>>(emptyList())
-        private set
-    var refreshing by mutableStateOf(false)
-        private set
-    var error by mutableStateOf<String?>(null)
-        private set
-
-    fun refresh() {
-        scope.launch { load() }
-    }
-
-    suspend fun load() {
-        refreshing = true
-        error = null
-        try {
-            contacts = app.chats.contacts()
-            requests = app.chats.requests()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = userText(e)
-        }
-        refreshing = false
-    }
-}
 
 /**
  * Start a chat with one or more contacts. Only contacts can join a chat (C-22): this screen also sends contact
@@ -130,10 +88,11 @@ fun NewChatScreen() {
                         app.act {
                             try {
                                 val uuid = app.chats.create(picked)
-                                // The chat screen finds the new chat in the list.
-                                app.chats.conversations()
-                                nav.back()
-                                nav.go(Route.Chat(uuid))
+                                // Only from this screen: the user can be somewhere else when the new chat is ready.
+                                if (nav.current == Route.NewChat) {
+                                    nav.back()
+                                    nav.go(Route.Chat(uuid))
+                                }
                             } finally {
                                 starting = false
                             }
@@ -159,17 +118,7 @@ fun NewChatScreen() {
                 if (incoming.isNotEmpty()) {
                     item(key = "h-in") { SectionHeader("Contact requests") }
                     items(incoming, key = { "in-" + it.uuid }) { r ->
-                        ListItem(
-                            leadingContent = { Initial(r.person.name, 40.dp) },
-                            supportingContent = r.person.nick.takeIf { it.isNotBlank() }?.let { { Text(r.person.email, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
-                            trailingContent = {
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    TextButton(onClick = { app.act { app.chats.answer(r, accept = false) } }) { Text("Deny") }
-                                    FilledTonalButton(onClick = { app.act(done = "Contact added") { app.chats.answer(r, accept = true) } }) { Text("Accept") }
-                                }
-                            },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        ) { Text(r.person.name, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        IncomingRequest(r) { yes -> app.act(done = if (yes) "Contact added" else null) { app.chats.answer(r, accept = yes) } }
                     }
                 }
                 when {
@@ -203,24 +152,11 @@ fun NewChatScreen() {
                 if (outgoing.isNotEmpty()) {
                     item(key = "h-out") { SectionHeader("Sent requests") }
                     items(outgoing, key = { "out-" + it.uuid }) { r ->
-                        ListItem(
-                            leadingContent = { Initial(r.person.name, 40.dp) },
-                            supportingContent = { Text("Pending") },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        ) { Text(r.person.name, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        SentRequest(r)
                     }
                 }
             }
         }
     }
-    if (adding) {
-        NameDialog(
-            "Add a contact",
-            "",
-            "Send request",
-            { email -> app.act(done = "Request sent") { app.chats.request(email.lowercase()) } },
-            { adding = false },
-            valid = { it.length in 3..255 && '@' in it && it.none(Char::isWhitespace) },
-        )
-    }
+    if (adding) AddContactDialog({ email -> app.act(done = "Request sent") { app.chats.request(email) } }, { adding = false })
 }

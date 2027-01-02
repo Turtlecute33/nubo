@@ -50,14 +50,20 @@ fun TransfersScreen() {
     val nav = LocalNav.current
     val list by app.transfers.list.collectAsStateWithLifecycle()
     val summary = remember(list) { app.transfers.summary(list) }
-    val ordered = remember(list) { list.sortedWith(compareBy<Transfer>({ !it.active }, { -it.id })) }
+    // What runs, then what waits in the order of the queue, then the finished ones, newest first.
+    val ordered = remember(list) {
+        list.filter { it.state == Transfer.State.RUNNING } + list.filter { it.state == Transfer.State.QUEUED } + list.asReversed().filter { !it.active }
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Transfers") },
                 navigationIcon = { IconAction(Icons.ArrowBack, "Back", nav::back) },
-                actions = { if (list.any { !it.active }) IconAction(Icons.DeleteSweep, "Clear finished", app.transfers::clearFinished) },
+                actions = {
+                    if (list.count { it.state == Transfer.State.FAILED } > 1) IconAction(Icons.Replay, "Try all again", app.transfers::retryFailed)
+                    if (list.any { !it.active }) IconAction(Icons.DeleteSweep, "Clear finished", app.transfers::clearFinished)
+                },
             )
         },
     ) { pad ->
@@ -73,7 +79,7 @@ fun TransfersScreen() {
                 ) {
                     Column(Modifier.padding(20.dp)) {
                         Text(
-                            "${summary.active} running" + if (summary.speed > 0) " · ${Format.speed(summary.speed)}" else "",
+                            "${summary.active} left" + if (summary.speed > 0) " · ${Format.speed(summary.speed)}" else "",
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Spacer(Modifier.height(12.dp))
@@ -117,8 +123,8 @@ private fun Row(t: Transfer, modifier: Modifier) {
                 Text(
                     when (t.state) {
                         Transfer.State.QUEUED -> "Waiting"
-                        Transfer.State.RUNNING -> "${Format.size(t.done)} of ${Format.size(t.size)}" + if (t.speed > 0) " · ${Format.speed(t.speed)}" else ""
-                        Transfer.State.DONE -> "Done · ${Format.size(t.size)}"
+                        Transfer.State.RUNNING -> Format.size(t.done) + (if (t.size >= 0) " of ${Format.size(t.size)}" else "") + if (t.speed > 0) " · ${Format.speed(t.speed)}" else ""
+                        Transfer.State.DONE -> "Done" + if (t.size >= 0) " · ${Format.size(t.size)}" else ""
                         Transfer.State.FAILED -> t.error ?: "Failed"
                         Transfer.State.CANCELED -> "Cancelled"
                     },

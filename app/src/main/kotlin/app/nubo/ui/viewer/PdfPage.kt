@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -47,7 +48,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -67,10 +67,13 @@ internal fun PdfPage(item: Item, current: Boolean, top: Dp, onTap: () -> Unit, o
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(item.uuid, attempt) {
         error = null
-        val opened = try {
-            // Not cancellable: a document that opens after the page left must still close.
-            withContext(Dispatchers.IO + NonCancellable) { PdfDoc.open(context, item) }
+        var opened: PdfDoc? = null
+        try {
+            // Not cancellable, and the document goes into a variable at once: withContext drops its result when the
+            // page left meanwhile, and the document must still close.
+            withContext(Dispatchers.IO + NonCancellable) { opened = PdfDoc.open(context, item) }
         } catch (e: CancellationException) {
+            opened?.closeLater(context)
             throw e
         } catch (e: SecurityException) {
             error = "This PDF has a password. Open it in another app."
@@ -79,13 +82,12 @@ internal fun PdfPage(item: Item, current: Boolean, top: Dp, onTap: () -> Unit, o
             error = userText(e)
             return@LaunchedEffect
         }
-        if (!isActive) return@LaunchedEffect opened.closeLater(context)
         doc = opened
         try {
             awaitCancellation()
         } finally {
             doc = null
-            opened.closeLater(context)
+            opened?.closeLater(context)
         }
     }
     val zoom = rememberZoom()
@@ -115,10 +117,16 @@ internal fun PdfPage(item: Item, current: Boolean, top: Dp, onTap: () -> Unit, o
 private fun PdfPageImage(doc: PdfDoc, index: Int, width: Int) {
     var bitmap by remember { mutableStateOf<ImageBitmap?>(null) }
     var ratio by remember { mutableFloatStateOf(A4) }
+    var failed by remember { mutableStateOf(false) }
     LaunchedEffect(doc, index, width) {
-        runCatching { doc.render(index, width) }.getOrNull()?.let { (b, r) ->
+        try {
+            val (b, r) = doc.render(index, width)
             ratio = r
             bitmap = b
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
         }
     }
     DisposableEffect(doc, index) {
@@ -126,7 +134,11 @@ private fun PdfPageImage(doc: PdfDoc, index: Int, width: Int) {
     }
     Box(Modifier.fillMaxWidth().aspectRatio(1f / ratio).background(Color.White), contentAlignment = Alignment.Center) {
         val b = bitmap
-        if (b != null) Image(b, "Page ${index + 1}", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds) else LoadingIndicator()
+        when {
+            b != null -> Image(b, "Page ${index + 1}", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+            failed -> Text("Page ${index + 1} cannot be shown", color = Color.Black)
+            else -> LoadingIndicator()
+        }
     }
 }
 

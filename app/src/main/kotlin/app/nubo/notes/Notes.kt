@@ -94,18 +94,19 @@ class Notes(private val drive: Drive, private val account: Account) {
     }
 
     /**
-     * Writes [text] as the content. [base] is the text that the editor started from: when the server has other
-     * text now, another device wrote in between, and the write stops with [NoteConflict] (N-69).
+     * Writes [text] as the content. [known]: the text that the editor started from, and a text that it sent with no
+     * answer. When the server has other text or another type now, another device wrote in between, and the write stops
+     * with [NoteConflict] (N-69).
      */
-    suspend fun save(note: Note, type: NoteType, text: String, base: String) = drive.guard {
+    suspend fun save(note: Note, type: NoteType, text: String, known: Set<String>) = drive.guard {
         val key = cipher(note)
         val (content, preview) = withContext(Dispatchers.Default) { seal(key, type, text) }
         lock.write {
             val now = content(note)
-            if (now.text != base) throw NoteConflict(now)
+            if (now.text != text && now.text !in known || now.type != null && now.type != type) throw NoteConflict(now)
             api.post("/v3/notes/content/edit", body(note.uuid).put("preview", preview).put("content", content).put("type", type.wire))
         }
-        // No [changed]: the open editor has the text, and the list reads again when it shows.
+        // No [changed]: the open editor has the text. It calls [announce] when it closes.
     }
 
     /**
@@ -141,7 +142,7 @@ class Notes(private val drive: Drive, private val account: Account) {
         keys[uuid] = keyText
         val note = Note(uuid, type, title, NoteText.preview(type, text), false, false, false, false, System.currentTimeMillis(), true, true, false, keyText)
         // The editor opens at once and finds the note here, before the list is read again.
-        cached = listOf(note) + cached.orEmpty()
+        cached = listOf(note) + cached.orEmpty().filter { it.uuid != uuid }
         changed()
         note
     }
@@ -186,6 +187,9 @@ class Notes(private val drive: Drive, private val account: Account) {
         keys.clear()
         cached = null
     }
+
+    /** An editor closed after a save: the list, which shows already, reads the new preview and time. */
+    fun announce() = changed()
 
     private suspend fun write(block: suspend () -> Unit) = drive.guard {
         lock.write { block() }

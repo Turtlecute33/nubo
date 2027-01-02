@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -106,7 +108,7 @@ fun PhotosScreen() {
             onPick = { uuid, name ->
                 PhotoCache.name(uuid, name)
                 app.prefs.edit { it.copy(camera = it.camera.copy(folder = uuid)) }
-                CameraJob.schedule(context, app.prefs.value.camera)
+                CameraJob.start(context, app.prefs.value.camera)
             },
             onDismiss = { picking = false },
         )
@@ -151,7 +153,7 @@ private fun Timeline(model: PhotosModel, folderName: String?, uploading: Boolean
         val refresh = rememberPullToRefreshState()
         PullToRefreshBox(
             isRefreshing = model.refreshing && media != null,
-            onRefresh = model::refresh,
+            onRefresh = { model.refresh(pull = true) },
             state = refresh,
             modifier = Modifier.fillMaxSize().padding(top = pad.calculateTopPadding()),
             indicator = {
@@ -159,12 +161,12 @@ private fun Timeline(model: PhotosModel, folderName: String?, uploading: Boolean
             },
         ) {
             when {
-                media == null && model.error != null -> ErrorState(model.error.orEmpty(), model::refresh, Modifier.fillMaxSize())
+                media == null && model.error != null -> ErrorState(model.error.orEmpty(), { model.refresh() }, Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
                 media == null -> LoadingBox(Modifier.fillMaxSize())
                 media.isEmpty() -> EmptyState(
                     Icons.PhotoLibrary,
                     "No photos yet",
-                    Modifier.fillMaxSize(),
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                     message = if (uploading) "New photos from the camera show here after their upload." else "Photos and videos in this folder show here.",
                 )
                 else -> LazyVerticalGrid(

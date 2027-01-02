@@ -9,7 +9,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.bouncycastle.crypto.digests.Blake3Digest
 import org.json.JSONObject
@@ -82,7 +81,7 @@ class Uploader(private val drive: Drive) {
             folder = false,
             size = size,
             mime = src.mime,
-            modified = src.modified.takeIf { it > 0 } ?: now,
+            modified = src.modified.takeIf { it > 0 } ?: src.created.takeIf { it > 0 } ?: now,
             created = src.created.takeIf { it > 0 } ?: src.modified.takeIf { it > 0 } ?: now,
             uploaded = now,
             key = fileKey.text(ring.version),
@@ -102,7 +101,7 @@ class Uploader(private val drive: Drive) {
             .put("mime", nameKey.encrypt(item.mime))
             .put("metadata", ring.encryptMeta(item.metaJson()))
             .put("version", ring.version)
-        drive.lock.write {
+        drive.lock.writeAfterUpload {
             try {
                 if (size == 0L) {
                     api.post("/v3/upload/empty", body)

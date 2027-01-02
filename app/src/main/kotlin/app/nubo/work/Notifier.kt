@@ -23,10 +23,10 @@ class Notifier(private val context: Context) {
 
     /** Creates the channels. Cheap; call before the first notification of each process. */
     fun setUp() {
+        nm.deleteNotificationChannel("camera") // 0.5.2 and older made it and never used it
         nm.createNotificationChannels(
             listOf(
                 NotificationChannel(TRANSFERS, "Transfers", NotificationManager.IMPORTANCE_LOW),
-                NotificationChannel(CAMERA, "Camera upload", NotificationManager.IMPORTANCE_MIN),
                 NotificationChannel(PROBLEMS, "Camera upload problems", NotificationManager.IMPORTANCE_DEFAULT),
             ),
         )
@@ -34,7 +34,7 @@ class Notifier(private val context: Context) {
 
     fun transfers(s: Summary): Notification {
         val title = when {
-            s.active == 0 -> "Transfers done"
+            s.active == 0 -> "Preparing the transfers"
             s.uploads == s.active -> plural(s.active, "upload")
             s.uploads == 0 -> plural(s.active, "download")
             else -> plural(s.active, "transfer")
@@ -45,10 +45,6 @@ class Notifier(private val context: Context) {
             .setOngoing(true)
             .build()
     }
-
-    fun camera(left: Int): Notification =
-        builder(CAMERA).setContentTitle("Camera upload").setContentText(if (left > 0) "${plural(left, "item")} to upload" else "Checking for new photos")
-            .setOngoing(true).build()
 
     /** Camera upload stopped: storage full, folder gone, session ended (review 38). [text] has no file names. */
     fun cameraStopped(text: String) {
@@ -90,10 +86,8 @@ class Notifier(private val context: Context) {
 
     companion object {
         const val TRANSFERS = "transfers"
-        const val CAMERA = "camera"
         const val PROBLEMS = "problems"
         const val TRANSFERS_ID = 1
-        const val CAMERA_ID = 2
         const val PROBLEM_ID = 3
         const val SKIPPED_ID = 4
     }

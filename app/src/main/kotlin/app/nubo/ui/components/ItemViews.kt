@@ -23,13 +23,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Checkbox
@@ -105,10 +100,25 @@ fun FileType.color(): Color {
     }
 }
 
+/** The colour that the user gave to a folder in any Filen app: a name of [app.nubo.drive.Ops.COLORS] or "#rrggbb". */
+@Composable
+fun Item.folderColor(): Color {
+    val x = AppTheme.extra
+    return when (color) {
+        "blue" -> x.document
+        "green" -> x.image
+        "purple" -> x.audio
+        "red" -> x.pdf
+        "gray" -> x.other
+        else -> if (CUSTOM_COLOR.matches(color)) Color(color.substring(1).toLong(16) or 0xFF000000) else x.folder
+    }
+}
+
+private val CUSTOM_COLOR = Regex("#[0-9a-fA-F]{6}")
+
 /** A tinted rounded square with the file type glyph. */
 @Composable
-fun FileTypeIcon(type: FileType, modifier: Modifier = Modifier, size: Dp = 40.dp, override: ImageVector? = null) {
-    val color = type.color()
+fun FileTypeIcon(type: FileType, modifier: Modifier = Modifier, size: Dp = 40.dp, override: ImageVector? = null, color: Color = type.color()) {
     Box(
         modifier.size(size).clip(RoundedCornerShape(size * 0.28f)).background(color.copy(alpha = 0.16f)),
         contentAlignment = Alignment.Center,
@@ -148,6 +158,9 @@ fun ThumbImage(thumb: Thumb, modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun Item.iconColor(): Color = if (folder) folderColor() else type.color()
+
+@Composable
 fun ItemThumb(item: Item, modifier: Modifier = Modifier, size: Dp = 40.dp, cornerFraction: Float = 0.28f) {
     val folderIcon = when {
         !item.folder -> null
@@ -156,7 +169,7 @@ fun ItemThumb(item: Item, modifier: Modifier = Modifier, size: Dp = 40.dp, corne
     }
     val thumb = rememberThumb(item)
     Box(modifier.size(size).clip(RoundedCornerShape(size * cornerFraction))) {
-        FileTypeIcon(item.type, Modifier.fillMaxSize(), size, folderIcon)
+        FileTypeIcon(item.type, Modifier.fillMaxSize(), size, folderIcon, item.iconColor())
         if (thumb != null) ThumbImage(thumb, Modifier.fillMaxSize())
         if (thumb != null && item.type == FileType.VIDEO) {
             Icon(Icons.PlayArrowFill, null, Modifier.size(size * 0.4f).align(Alignment.Center), tint = Color.White)
@@ -250,7 +263,7 @@ fun ItemTile(
                 val thumb = if (item.folder) null else rememberThumb(item)
                 if (thumb == null) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        FileTypeIcon(item.type, size = 72.dp, override = if (item.folder) Icons.FolderFill else null)
+                        FileTypeIcon(item.type, size = 72.dp, color = item.iconColor())
                     }
                 } else {
                     ThumbImage(thumb, Modifier.fillMaxSize().clip(MaterialTheme.shapes.medium))
@@ -294,21 +307,16 @@ fun ItemCollection(
     modifier: Modifier = Modifier,
     offline: Set<String> = emptySet(),
     contentPadding: PaddingValues = PaddingValues(bottom = 96.dp),
-    listState: LazyListState = rememberLazyListState(),
-    gridState: LazyGridState = rememberLazyGridState(),
-    header: (@Composable () -> Unit)? = null,
 ) {
     val selecting = selection.isNotEmpty()
     if (grid) {
         LazyVerticalGrid(
             columns = GridCells.Adaptive(152.dp),
-            state = gridState,
             modifier = modifier,
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = contentPadding.calculateTopPadding() + 4.dp, bottom = contentPadding.calculateBottomPadding()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (header != null) item(key = "header", span = { GridItemSpan(maxLineSpan) }) { header() }
             items(items.size, key = { items[it].uuid }, contentType = { if (items[it].folder) 0 else 1 }) { i ->
                 val item = items[i]
                 ItemTile(
@@ -324,8 +332,7 @@ fun ItemCollection(
             }
         }
     } else {
-        LazyColumn(state = listState, modifier = modifier, contentPadding = contentPadding) {
-            if (header != null) item(key = "header") { header() }
+        LazyColumn(modifier = modifier, contentPadding = contentPadding) {
             items(items.size, key = { items[it].uuid }, contentType = { if (items[it].folder) 0 else 1 }) { i ->
                 val item = items[i]
                 ItemRow(

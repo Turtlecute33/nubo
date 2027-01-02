@@ -44,7 +44,7 @@ Protocol facts have IDs `F-nn` in [research/protocol.md](research/protocol.md).
 - Notes: no tags, no note history, no sharing of notes with other users, no edit of rich-text notes (§12).
 - Chat: no attachments, no link previews, no avatars, no typing or presence, no add or remove of
   participants after the start, no chat notifications or checks in the background (§13).
-- Contacts: only what a chat needs (list, send a request, accept, deny). No remove, no block.
+- Contacts: only what a chat or a share needs (list, send a request, accept, deny). No remove, no block.
 - No server-side search index (F-68, F-91).
 - No WebSocket events (F-18). An open chat screen polls instead (§13).
 - No write access in folders that other users share with me (read and download only).
@@ -73,7 +73,10 @@ Protocol facts have IDs `F-nn` in [research/protocol.md](research/protocol.md).
 - Transfers: each chunk is one request, so the wait for each request sets the speed. A download has 16 chunk
   requests at a time and keeps up to 24 chunks in memory (`Content.inOrder`, also for offline copies); an upload
   has 8. The queue runs 4 files at a time. `Api` limits the whole app to 32 download and 16 upload requests,
-  the numbers of the Filen TS SDK (F-87), and spreads the chunks over the Filen hosts (§8).
+  the numbers of the Filen TS SDK (F-87), and spreads the chunks over the Filen hosts (§8). The chunks of a viewer or
+  a thumbnail do not wait behind the transfers (R-113).
+- A lost network does not fail the queue: a file that fails while the network is away or changes waits and starts
+  again (`net/Online`, R-109). The transfer job also runs while folders are read, before the first file (R-110).
 
 ## 5. Dependencies
 
@@ -101,9 +104,9 @@ PBKDF2 by hand over HMAC-SHA512, RSA-OAEP, HMAC), `ImageDecoder`, `MediaPlayer`,
 | Offline index (names, file keys) | `noBackupFilesDir/offline/index.bin` | `003` with the session cache key |
 | Thumbnails | `cacheDir/thumbs/<hash>` | AES-256-GCM with the session cache key |
 | Tree copies for search and Photos (names, file keys), at most two | `cacheDir/trees/<hash>` | AES-256-GCM with the session cache key; each record is bound to its file and place |
-| Camera upload mark | `noBackupFilesDir/camera-mark.json` | Not secret: a MediaStore ID and a time |
+| Camera upload mark and tries | `noBackupFilesDir/camera-mark.json`, `camera-try.json` | Not secret: MediaStore IDs and times |
 | Logout mark | `noBackupFilesDir/wipe-pending` | Empty; the next start finishes a stopped wipe (review 74) |
-| Notes, chats, contacts, their keys | Memory only | Not on the disk; gone at logout and when the process ends |
+| Notes, chats, contacts, their keys; unsaved note text and chat drafts | Memory only | Not on the disk; gone at logout and when the process ends |
 
 - The cache key is 32 random bytes made at login. It lives only in the encrypted session.
 - No plain file content goes to the disk. Viewers read chunks into memory. "Open with" and "Send a
@@ -128,6 +131,14 @@ PBKDF2 by hand over HMAC-SHA512, RSA-OAEP, HMAC), `ImageDecoder`, `MediaPlayer`,
 - Copied links are sensitive clips. The app clears the clip when the user comes back to the app, or after
   1 minute in the app, if the clip is still its own (review 49).
 - Tapjacking: the window drops touches that go through an overlay of another app.
+- Password fields give accessibility services dots, not the password (R-105). The plain secure field of Compose 1.13
+  gives them the password.
+- The own RSA public key comes from the private key, not from the server: note and chat keys are encrypted with it
+  (R-107).
+- An answer "the session ended" does not log out at once. `Account.ended` first asks the server if the key itself is
+  refused, because Filen gives the same code for other refusals, and a logout deletes the offline files (R-104).
+- The app opens only the file and folder links of `app.filen.io` and `drive.filen.io`; the other pages of these hosts
+  stay in the browser (R-121).
 - The keyboard does not learn from the password, code, search, link, name, note and chat fields
   (`IME_FLAG_NO_PERSONALIZED_LEARNING`).
 - Note HTML (rich text, checklists) and chat text come from other users too. Nubo never renders them as
@@ -165,8 +176,10 @@ PBKDF2 by hand over HMAC-SHA512, RSA-OAEP, HMAC), `ImageDecoder`, `MediaPlayer`,
   (at most three times for the developer), but not to accounts that it does not find eligible (for example,
   made through a VPN). The browser opens the link: the app does not connect to it. Login never sends a referral.
 - Errors: the user sees short text from one place (`userText`); server text is never shown.
-- Retries: only in `Api` (review 45). Network errors, 5xx and 429 get two more tries with a short wait; API
-  errors, a too large answer and the login do not.
+- Retries: only in `Api` (review 45). Network errors, 5xx and rate limits get two more tries with a short wait; other
+  API errors, a too large answer and the login do not.
+- A chunk host that never worked, and whose chunk then works on the `filen.io` host, is not used again in this process
+  (R-114): a network can block the extra domains.
 - What Filen still sees (F-90): the email, IP address and times; the folder tree shape; file sizes;
   unsalted name hashes on v1/v2 accounts; shares and links. The README tells this.
 
@@ -175,7 +188,11 @@ PBKDF2 by hand over HMAC-SHA512, RSA-OAEP, HMAC), `ImageDecoder`, `MediaPlayer`,
 - A JobScheduler job with MediaStore content triggers for images and (optional) videos under
   `DCIM/`, on any network or only unmetered networks.
 - It uploads media added after the time the user turned it on (or all, if the user chose that), in
-  the order they were added, and stores a mark of the last one, so each item uploads once.
+  the order they were added, and stores a mark of the last photo and of the last video, so each item uploads once.
+  Turning camera upload on again starts with an empty mark, so that "All photos" means all of them; files that are in
+  the cloud folder with the same name and size are not sent again (R-106).
+- A boot, a change of the settings or the access, and the switch start a run for the media that wait already; the job
+  then waits for new media (R-108).
 - No media location permission: Android removes the GPS position from the files. The dialog that turns
   camera upload on tells this.
 - The job cannot be persisted (content triggers), so a boot receiver schedules it again after a reboot
@@ -196,6 +213,7 @@ PBKDF2 by hand over HMAC-SHA512, RSA-OAEP, HMAC), `ImageDecoder`, `MediaPlayer`,
 - Each create, move, restore and rename updates the shares and links of the folder (F-53).
 - Same name on upload: the server replaces the old file and keeps it as a version when the account
   has versioning on (F-52).
+- Shares go only to contacts, with the public key of the contact entry, as in the official apps (F-78).
 - Folder upload: a file with the same name, size and modified time in the cloud folder is not sent again.
   The queue is not kept over a process death, so a second pick of the folder uploads only what is missing.
 
@@ -229,6 +247,8 @@ Facts: [research/notes.md](research/notes.md) (`N-nn`).
 - Saves: 1.5 s after the last edit, when the app goes to the background, and when the editor closes; one
   at a time, in the app scope. Before each save Nubo reads the server content: if another device changed
   it, Nubo keeps both (the local text goes to a new note "… (conflict)") and shows the other text (N-69).
+- An editor stays in memory until the server has its text (`NoteEditors`): a rotation, the app lock, Back or a failed
+  save does not lose it (R-111).
 - Size: a content of 1 048 575 encrypted characters or more is refused before the write (N-55).
 
 ## 13. Chat

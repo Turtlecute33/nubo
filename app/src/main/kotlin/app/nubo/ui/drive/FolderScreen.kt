@@ -5,22 +5,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FloatingActionButtonMenu
 import androidx.compose.material3.FloatingActionButtonMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -46,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -71,6 +64,7 @@ import app.nubo.ui.components.LoadingBox
 import app.nubo.ui.components.NameDialog
 import app.nubo.ui.nav.LocalNav
 import app.nubo.ui.nav.Route
+import app.nubo.ui.search.SearchEntries
 
 /**
  * One listing: a drive folder, Recents, Favourites, Trash, Links, shares, Offline, or a folder of a public
@@ -116,6 +110,7 @@ fun FolderScreen(listing: Listing, title: String, isRoot: Boolean = false) {
     BackHandler(enabled = fabOpen) { fabOpen = false }
 
     fun open(item: Item) {
+        fabOpen = false
         when {
             selection.isNotEmpty() -> selection = if (item.uuid in selection) selection - item.uuid else selection + item.uuid
             item.folder -> child(listing, item)?.let { nav.go(Route.Folder(it, item.name)) }
@@ -128,16 +123,11 @@ fun FolderScreen(listing: Listing, title: String, isRoot: Boolean = false) {
         topBar = {
             if (selection.isNotEmpty()) {
                 SelectionBar(
-                    count = selected.size,
-                    listing = listing,
-                    onClose = { selection = emptySet() },
+                    selected,
+                    listing,
+                    actions,
                     onAll = { selection = items.orEmpty().map { it.uuid }.toSet() },
-                    onDownload = { actions.download(selected); selection = emptySet() },
-                    onMove = { actions.moving = selected; selection = emptySet() },
-                    onTrash = { actions.trashing = selected; selection = emptySet() },
-                    onRestore = { actions.restore(selected); selection = emptySet() },
-                    onDelete = { actions.deleting = selected; selection = emptySet() },
-                    onOffline = { actions.offline(selected); selection = emptySet() },
+                    onClear = { selection = emptySet() },
                 )
             } else {
                 LargeFlexibleTopAppBar(
@@ -145,7 +135,7 @@ fun FolderScreen(listing: Listing, title: String, isRoot: Boolean = false) {
                     subtitle = folder.items?.let { { Text(count(it)) } },
                     navigationIcon = { if (!isRoot) IconAction(Icons.ArrowBack, "Back", nav::back) },
                     actions = {
-                        IconAction(Icons.Search, "Search", { nav.go(Route.Search) })
+                        IconAction(Icons.Search, "Search", { nav.go(Route.Search(SearchEntries.new())) })
                         IconAction(if (view.grid) Icons.ViewList else Icons.GridView, if (view.grid) "List" else "Grid", {
                             app.prefs.setView(viewKey, view.copy(grid = !view.grid))
                         })
@@ -192,7 +182,7 @@ fun FolderScreen(listing: Listing, title: String, isRoot: Boolean = false) {
         val refresh = rememberPullToRefreshState()
         PullToRefreshBox(
             isRefreshing = folder.refreshing && items != null,
-            onRefresh = folder::refresh,
+            onRefresh = { folder.refresh(pull = true) },
             state = refresh,
             modifier = Modifier.fillMaxSize().padding(top = pad.calculateTopPadding()),
             indicator = {
@@ -202,7 +192,7 @@ fun FolderScreen(listing: Listing, title: String, isRoot: Boolean = false) {
             // The empty and error states scroll, so that pull to refresh works there too (review 91).
             when {
                 folder.items == null && folder.error != null ->
-                    ErrorState(folder.error.orEmpty(), folder::refresh, Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
+                    ErrorState(folder.error.orEmpty(), { folder.refresh() }, Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
                 folder.items == null -> LoadingBox(Modifier.fillMaxSize())
                 items == null -> Unit // The first sort runs (one frame).
                 items.isEmpty() -> EmptyFor(listing, Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
@@ -212,7 +202,8 @@ fun FolderScreen(listing: Listing, title: String, isRoot: Boolean = false) {
                     selection = selection,
                     onClick = ::open,
                     onLongClick = { item ->
-                        if (listing.writable || listing == Listing.Trash || listing == Listing.Recents || listing == Listing.Favorites) {
+                        fabOpen = false
+                        if (listing.writable || listing == Listing.Trash || listing == Listing.Favorites || listing == Listing.Offline) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             selection = selection + item.uuid
                         } else {
@@ -226,7 +217,7 @@ fun FolderScreen(listing: Listing, title: String, isRoot: Boolean = false) {
             }
         }
     }
-    ItemActionsHost(actions, listing)
+    ItemActionsHost(actions, listing, onConfirmed = { selection = emptySet() })
     if (creating) {
         listing.folder?.let { parent -> NameDialog("New folder", "", "Create", { actions.run { app.drive.ops.createFolder(parent, it) } }, { creating = false }) }
     }
@@ -260,7 +251,6 @@ private fun EmptyFor(listing: Listing, modifier: Modifier) {
     val (icon, title, text) = when (listing) {
         Listing.Trash -> Triple(Icons.Delete, "The trash is empty", null)
         Listing.Favorites -> Triple(Icons.Star, "No favourites", "Add files and folders from their menu.")
-        Listing.Recents -> Triple(Icons.History, "Nothing recent", null)
         Listing.Links -> Triple(Icons.Link, "No public links", "Make a link from the menu of a file or folder.")
         Listing.SharedIn -> Triple(Icons.Group, "Nothing shared with you", null)
         Listing.SharedOut -> Triple(Icons.Group, "You share nothing", "Share from the menu of a file or folder.")
@@ -283,7 +273,7 @@ private fun SortMenu(open: Boolean, view: FolderView, onClose: () -> Unit, onCha
             DropdownMenuItem(
                 text = { Text(label) },
                 onClick = { onChange(view.copy(sort = s)); onClose() },
-                trailingIcon = { if (view.sort == s) Icon(Icons.Check, null) },
+                trailingIcon = { if (view.sort == s) Icon(Icons.Check, "Selected") },
             )
         }
         HorizontalDivider()
@@ -295,34 +285,42 @@ private fun SortMenu(open: Boolean, view: FolderView, onClose: () -> Unit, onCha
     }
 }
 
+/** The bar of a selection. It closes the selection after each action, but not when the user cancels a dialog. */
 @Composable
-private fun SelectionBar(
-    count: Int,
-    listing: Listing,
-    onClose: () -> Unit,
-    onAll: () -> Unit,
-    onDownload: () -> Unit,
-    onMove: () -> Unit,
-    onTrash: () -> Unit,
-    onRestore: () -> Unit,
-    onDelete: () -> Unit,
-    onOffline: () -> Unit,
-) {
+private fun SelectionBar(selected: List<Item>, listing: Listing, actions: ItemActions, onAll: () -> Unit, onClear: () -> Unit) {
+    var more by remember { mutableStateOf(false) }
+    fun then(block: () -> Unit) = { block(); onClear() }
     TopAppBar(
-        title = { Text("$count selected") },
-        navigationIcon = { IconAction(Icons.Close, "Clear selection", onClose) },
+        // The number only: with the actions, a longer text has no room on a narrow phone.
+        title = { Text("${selected.size}", Modifier.semantics { contentDescription = "${selected.size} selected" }) },
+        navigationIcon = { IconAction(Icons.Close, "Clear selection", onClear) },
         colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
         actions = {
             IconAction(Icons.SelectAll, "Select all", onAll)
             if (listing == Listing.Trash) {
-                IconAction(Icons.SettingsBackupRestore, "Restore", onRestore)
-                IconAction(Icons.DeleteForever, "Delete for ever", onDelete)
+                IconAction(Icons.SettingsBackupRestore, "Restore", then { actions.restore(selected) })
+                IconAction(Icons.DeleteForever, "Delete for ever", { actions.deleting = selected })
             } else {
-                IconAction(Icons.Download, "Download", onDownload)
-                IconAction(Icons.OfflinePin, "Keep offline", onOffline)
+                IconAction(Icons.Download, "Download", then { actions.download(selected) })
                 if (listing.writable) {
-                    IconAction(Icons.DriveFileMove, "Move", onMove)
-                    IconAction(Icons.Delete, "Move to trash", onTrash)
+                    IconAction(Icons.DriveFileMove, "Move", { actions.moving = selected })
+                    IconAction(Icons.Delete, "Move to trash", { actions.trashing = selected })
+                }
+                Box {
+                    IconAction(Icons.MoreVert, "More", { more = true })
+                    DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                        @Composable
+                        fun entry(icon: ImageVector, label: String, enabled: Boolean = true, action: () -> Unit) =
+                            DropdownMenuItem(text = { Text(label) }, leadingIcon = { Icon(icon, null) }, enabled = enabled, onClick = { more = false; then(action)() })
+                        if (listing == Listing.Offline) {
+                            entry(Icons.OfflinePinFill, "Remove offline copies") { actions.removeOffline(selected) }
+                        } else {
+                            // Only files can be offline.
+                            entry(Icons.OfflinePin, "Keep offline", enabled = selected.any { !it.folder }) { actions.offline(selected) }
+                            if (selected.all { it.favorite }) entry(Icons.StarFill, "Remove from favourites") { actions.favorite(selected, false) }
+                            else entry(Icons.Star, "Add to favourites") { actions.favorite(selected, true) }
+                        }
+                    }
                 }
             }
         },

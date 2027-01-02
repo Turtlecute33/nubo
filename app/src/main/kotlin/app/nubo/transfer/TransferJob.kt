@@ -5,7 +5,6 @@ import android.app.job.JobParameters
 import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
-import android.content.Context
 import app.nubo.NuboApp
 import app.nubo.app
 import app.nubo.work.Notifier
@@ -32,7 +31,7 @@ class TransferJob : JobService() {
                 // At most one notification update a second: the system drops faster ones.
                 while (true) {
                     val summary = a.transfers.summary(a.transfers.list.value)
-                    if (summary.active == 0) break
+                    if (summary.active == 0 && !a.transfers.preparing) break
                     setNotification(params, Notifier.TRANSFERS_ID, a.notifier.transfers(summary), JOB_END_NOTIFICATION_POLICY_REMOVE)
                     delay(1_000)
                 }
@@ -56,7 +55,8 @@ class TransferJob : JobService() {
      */
     override fun onStopJob(params: JobParameters): Boolean {
         work?.cancel()
-        val again = params.stopReason != JobParameters.STOP_REASON_USER && app.transfers.summary(app.transfers.list.value).active > 0
+        val busy = app.transfers.preparing || app.transfers.summary(app.transfers.list.value).active > 0
+        val again = params.stopReason != JobParameters.STOP_REASON_USER && busy
         if (params.stopReason == JobParameters.STOP_REASON_USER) app.transfers.cancelAll()
         queued = again
         return again
@@ -81,7 +81,5 @@ class TransferJob : JobService() {
                 .build()
             queued = runCatching { js.schedule(info) == JobScheduler.RESULT_SUCCESS }.getOrDefault(false)
         }
-
-        fun cancel(context: Context) = context.getSystemService(JobScheduler::class.java).cancel(ID)
     }
 }

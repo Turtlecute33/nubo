@@ -16,7 +16,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
@@ -27,7 +28,6 @@ import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.SheetValue
@@ -46,8 +46,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.nubo.api.ApiException
@@ -60,7 +58,7 @@ import app.nubo.ui.components.ConfirmDialog
 import app.nubo.ui.components.EmptyState
 import app.nubo.ui.components.ItemThumb
 import app.nubo.ui.components.LoadingBox
-import app.nubo.ui.components.PrivateTextInput
+import app.nubo.ui.components.PasswordField
 import app.nubo.ui.components.SectionHeader
 import app.nubo.ui.components.Toggle
 import app.nubo.ui.components.userText
@@ -87,14 +85,14 @@ fun LinkSheet(item: Item, onDismiss: () -> Unit) {
     var attempt by remember { mutableIntStateOf(0) }
     var expiration by remember { mutableStateOf("never") }
     var protect by remember { mutableStateOf(false) }
-    var password by remember { mutableStateOf("") }
+    val password = remember { TextFieldState() }
     var removing by remember { mutableStateOf(false) }
 
     fun show(s: LinkState) {
         state = s
         expiration = known(s.expiration)
         protect = s.hasPassword
-        password = ""
+        password.clearText()
     }
 
     LaunchedEffect(item.uuid, attempt) {
@@ -166,18 +164,17 @@ fun LinkSheet(item: Item, onDismiss: () -> Unit) {
                         protect = protect,
                         onProtect = { on ->
                             protect = on
-                            if (!on) password = ""
+                            if (!on) password.clearText()
                         },
                         password = password,
-                        onPassword = { password = it },
                         hadPassword = s.enabled && s.hasPassword,
                         enabled = !busy,
                     )
                     AnimatedVisibility(error != null) {
                         Text(error.orEmpty(), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
                     }
-                    val changed = !s.enabled || expiration != known(s.expiration) || protect != s.hasPassword || password.isNotEmpty()
-                    val ready = !busy && changed && (!protect || password.isNotEmpty())
+                    val changed = !s.enabled || expiration != known(s.expiration) || protect != s.hasPassword || password.text.isNotEmpty()
+                    val ready = !busy && changed && (!protect || password.text.isNotEmpty())
                     Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (s.enabled) {
                             TextButton(onClick = { removing = true }, enabled = !busy) {
@@ -185,7 +182,7 @@ fun LinkSheet(item: Item, onDismiss: () -> Unit) {
                             }
                         }
                         Spacer(Modifier.weight(1f))
-                        Button(onClick = { write { sharing.setLink(item, expiration, password.takeIf { protect }) } }, enabled = ready) {
+                        Button(onClick = { write { sharing.setLink(item, expiration, password.text.toString().takeIf { protect }) } }, enabled = ready) {
                             if (busy) LoadingIndicator(Modifier.size(24.dp), color = MaterialTheme.colorScheme.onPrimary)
                             else Text(if (s.enabled) "Save changes" else "Make a public link")
                         }
@@ -278,8 +275,7 @@ private fun Settings(
     onExpiration: (String) -> Unit,
     protect: Boolean,
     onProtect: (Boolean) -> Unit,
-    password: String,
-    onPassword: (String) -> Unit,
+    password: TextFieldState,
     hadPassword: Boolean,
     enabled: Boolean,
 ) {
@@ -291,19 +287,13 @@ private fun Settings(
     }
     Toggle(Icons.Key, "Password", null, protect, Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp), enabled = enabled, onChange = onProtect)
     AnimatedVisibility(protect) {
-        PrivateTextInput {
-            OutlinedTextField(
-                value = password,
-                onValueChange = { onPassword(it.take(256)) },
-                label = { Text("Link password") },
-                supportingText = if (hadPassword) ({ Text("Enter the password again to keep it, or a new one") }) else null,
-                singleLine = true,
-                enabled = enabled,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
-            )
-        }
+        PasswordField(
+            password,
+            "Link password",
+            Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+            enabled = enabled,
+            support = if (hadPassword) "Enter the password again to keep it, or a new one" else null,
+        )
     }
 }
 

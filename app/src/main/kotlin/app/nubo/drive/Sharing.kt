@@ -7,6 +7,7 @@ import app.nubo.crypto.Keyring
 import app.nubo.crypto.hex
 import app.nubo.drive.Drive.Companion.objects
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -18,6 +19,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** The state of the public link of one item. [url] holds the key: show it, never log it. */
 data class LinkState(
@@ -42,11 +44,33 @@ class Sharing internal constructor(private val drive: Drive) {
     private val api get() = drive.api
 
     /**
-     * The copies to shares and links, and the removal of a share or a link, one at a time: a removal must not
-     * run between the read of the receivers and the copies, or a receiver that the user just removed gets the
-     * new items.
+     * The copies of new items to shares and links run together ([together]); a rename and the removal of a share or a
+     * link run alone ([alone]): a removal must not run between the read of the receivers and the copies, or a receiver
+     * that the user just removed gets the new items.
      */
-    private val changes = Mutex()
+    private val changes = Semaphore(TOGETHER)
+    private val single = Mutex()
+
+    private suspend fun <T> together(block: suspend () -> T): T = changes.withPermit { block() }
+
+    /**
+     * Files run together. A folder runs alone: an upload into it that ends between the read of its tree and its share
+     * would be in neither of them.
+     */
+    private suspend fun <T> copies(items: List<Item>, block: suspend () -> T): T = if (items.any { it.folder }) alone(block) else together(block)
+
+    private suspend fun <T> alone(block: suspend () -> T): T = single.withLock {
+        var held = 0
+        try {
+            while (held < TOGETHER) {
+                changes.acquire()
+                held++
+            }
+            block()
+        } finally {
+            repeat(held) { changes.release() }
+        }
+    }
 
     // ---- propagation (F-53) ----
 
@@ -65,12 +89,12 @@ class Sharing internal constructor(private val drive: Drive) {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: Exception) {
-            drive.warn("Saved. The shares and links of this folder did not get the change.")
+            drive.warn(MISSED)
         }
     }
 
     /** Adds [items] (and everything inside the folders among them) to the shares and links of [parent]. */
-    suspend fun propagate(parent: String, items: List<Item>) = changes.withLock {
+    suspend fun propagate(parent: String, items: List<Item>) = copies(items) {
         coroutineScope {
             val links = async { api.post("/v3/item/linked", JSONObject().put("uuid", parent)) }
             val shared = async { api.post("/v3/item/shared", JSONObject().put("uuid", parent)) }
@@ -85,7 +109,7 @@ class Sharing internal constructor(private val drive: Drive) {
     }
 
     /** After a rename: the new name goes to every share and link that holds the item. */
-    suspend fun renamed(item: Item) = changes.withLock {
+    suspend fun renamed(item: Item) = alone {
         coroutineScope {
             val ring = drive.keys()
             val links = async { api.post("/v3/item/linked", JSONObject().put("uuid", item.uuid)) }
@@ -146,7 +170,13 @@ class Sharing internal constructor(private val drive: Drive) {
         val pw = if (password.isNullOrEmpty()) "empty" else "notempty"
         val current = linkState(item)
         if (item.folder) {
-            if (!current.enabled) createFolderLink(item)
+            if (current.enabled && item.uuid in halfMade) {
+                api.post("/v3/dir/link/remove", JSONObject().put("uuid", item.uuid))
+                createFolderLink(item)
+            } else if (!current.enabled) {
+                createFolderLink(item)
+            }
+            halfMade -= item.uuid
             api.post(
                 "/v3/dir/link/edit",
                 JSONObject().put("uuid", item.uuid).put("expiration", expiration).put("password", pw)
@@ -167,9 +197,9 @@ class Sharing internal constructor(private val drive: Drive) {
     }
 
     suspend fun removeLink(item: Item) = drive.guard {
-        changes.withLock {
+        alone {
             val state = linkState(item)
-            if (!state.enabled) return@guard
+            if (!state.enabled) return@alone
             drive.lock.write {
                 if (item.folder) {
                     api.post("/v3/dir/link/remove", JSONObject().put("uuid", item.uuid))
@@ -185,12 +215,23 @@ class Sharing internal constructor(private val drive: Drive) {
         drive.invalidate(Listing.Links)
     }
 
+    /** Folders whose link stopped halfway and could not be removed (no network): the next try makes it again. */
+    private val halfMade: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     private suspend fun createFolderLink(folder: Item) {
         val ring = drive.keys()
         val linkUuid = UUID.randomUUID().toString()
         val key = if (ring.version >= 3) Bytes.random(32).hex() else Bytes.alnum(32)
         val inside = drive.tree(folder.uuid)
-        drive.lock.write { addToLink(linkUuid, ring.encryptMeta(key), ring, listOf(folder) + inside, rootParent = folder.uuid) }
+        try {
+            drive.lock.write { addToLink(linkUuid, ring.encryptMeta(key), ring, listOf(folder) + inside, rootParent = folder.uuid) }
+        } catch (e: Throwable) {
+            // A half-made link exists for the server: a second try would keep it, and visitors would miss files.
+            halfMade += folder.uuid
+            withContext(NonCancellable) { runCatching { api.post("/v3/dir/link/remove", JSONObject().put("uuid", folder.uuid)) } }
+                .onSuccess { halfMade -= folder.uuid }
+            throw e
+        }
     }
 
     /** Adds [items] to one folder link. The item [rootParent] (the link root) gets the parent "base". */
@@ -213,23 +254,25 @@ class Sharing internal constructor(private val drive: Drive) {
             .map { ShareUser(it.optLong("id"), it.optText("email")) }
     }
 
-    /** Shares [item] (and all inside, for a folder) with the Filen user [email]. Read only for the receiver. */
-    suspend fun share(item: Item, email: String) = drive.guard {
-        val mail = email.trim()
-        val key = try {
-            api.post("/v3/user/publicKey", JSONObject().put("email", mail)).getString("publicKey")
-        } catch (e: ApiException) {
-            // Only a refused address means "no account"; an ended session or a server problem keeps its own text.
-            if (e.sessionEnded || e.transient) throw e
-            throw IOException("No Filen account has this email address", e)
-        }
+    /**
+     * Shares [item] (and all inside, for a folder) with a contact of this account, by [email] and [publicKey]. Read
+     * only for the receiver. Only contacts, like the official apps: for another address Filen gives the code of an ended
+     * session, and for an address with no account even a made-up public key (issue 1, F-78).
+     */
+    suspend fun share(item: Item, email: String, publicKey: String) = drive.guard {
         val all = if (item.folder) listOf(item) + drive.tree(item.uuid) else listOf(item)
-        shareTo(mail, key, all, root = item.uuid)
-        drive.invalidate(Listing.SharedOut)
+        try {
+            shareTo(email, publicKey, all, root = item.uuid)
+        } catch (e: ApiException) {
+            if (e.sessionEnded && !api.keyRefused()) throw IOException("Filen refused this user. Only your contacts can get shares.", e)
+            throw e
+        } finally {
+            drive.invalidate(Listing.SharedOut)
+        }
     }
 
     suspend fun stopSharing(item: Item, user: ShareUser) = drive.guard {
-        changes.withLock { api.post("/v3/item/shared/out/remove", JSONObject().put("uuid", item.uuid).put("receiverId", user.id)) }
+        alone { api.post("/v3/item/shared/out/remove", JSONObject().put("uuid", item.uuid).put("receiverId", user.id)) }
         drive.invalidate(Listing.SharedOut)
     }
 
@@ -269,7 +312,12 @@ class Sharing internal constructor(private val drive: Drive) {
 
     companion object {
         val EXPIRATIONS = listOf("never", "1h", "6h", "1d", "3d", "7d", "14d", "30d")
+        /** The write worked, but not its copies to shares and links. */
+        const val MISSED = "Saved. The shares and links of this folder did not get the change."
         private const val PARALLEL = 6
+
+        /** Files that get their copies to shares and links at the same time: all files of the queue and camera upload. */
+        private const val TOGETHER = 8
 
         /** What older clients send for "no password": the old hash of the text "empty" (research F-76). */
         private val EMPTY_HASH = app.nubo.crypto.Names.v2Hash("empty".encodeToByteArray())

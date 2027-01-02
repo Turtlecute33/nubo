@@ -1,5 +1,7 @@
 package app.nubo.drive
 
+import app.nubo.api.ApiException
+import app.nubo.crypto.Bytes
 import app.nubo.crypto.DataKey
 import app.nubo.crypto.MetaKey
 import org.json.JSONObject
@@ -14,11 +16,11 @@ import java.util.UUID
 class Ops internal constructor(private val drive: Drive) {
     private val api get() = drive.api
 
-    suspend fun createFolder(parent: String, name: String): Item = drive.guard {
+    /** [uuid]: the same one for a second try after a lost answer, so that the server knows the folder. */
+    suspend fun createFolder(parent: String, name: String, uuid: String = UUID.randomUUID().toString()): Item = drive.guard {
         val clean = NameRules.clean(name)
         val ring = drive.keys()
         val now = System.currentTimeMillis()
-        val uuid = UUID.randomUUID().toString()
         val meta = JSONObject().put("name", clean).put("creation", now).toString()
         val result = drive.lock.write {
             api.post(
@@ -60,6 +62,7 @@ class Ops internal constructor(private val drive: Drive) {
             }
         }
         drive.invalidate(Listing.Dir(parent), Listing.Recents, Listing.Favorites, Listing.Links, Listing.SharedOut)
+        drive.changeOffline(item.uuid) { it.copy(name = clean) }
         drive.sharing.renamedAfter(renamed)
         renamed
     }
@@ -69,69 +72,101 @@ class Ops internal constructor(private val drive: Drive) {
         val ring = drive.keys()
         var skipped = 0
         val moved = ArrayList<Item>()
-        drive.lock.write {
-            for (item in items) {
-                if (item.parent == to || item.uuid == to) continue
-                val clash = api.post(if (item.folder) "/v3/dir/exists" else "/v3/file/exists", JSONObject().put("nameHashed", ring.hashName(item.name)).put("parent", to))
-                if (clash.optBoolean("exists")) {
-                    skipped++
-                    continue
+        // An error in the middle: the items before it moved, so the lists and the shares get them (also in the other
+        // writes of many items below).
+        try {
+            drive.lock.write {
+                for (item in items) {
+                    if (item.parent == to || item.uuid == to) continue
+                    val clash = api.post(if (item.folder) "/v3/dir/exists" else "/v3/file/exists", JSONObject().put("nameHashed", ring.hashName(item.name)).put("parent", to))
+                    if (clash.optBoolean("exists")) {
+                        skipped++
+                        continue
+                    }
+                    api.post(if (item.folder) "/v3/dir/move" else "/v3/file/move", JSONObject().put("uuid", item.uuid).put("to", to))
+                    moved += item.copy(parent = to)
                 }
-                api.post(if (item.folder) "/v3/dir/move" else "/v3/file/move", JSONObject().put("uuid", item.uuid).put("to", to))
-                moved += item.copy(parent = to)
             }
+        } finally {
+            // Recents, Favourites and Links hold the parent too: the next move or rename from there needs the new one.
+            val lists = items.map { Listing.Dir(it.parent) } + listOf(Listing.Dir(to), Listing.Recents, Listing.Favorites, Listing.Links, Listing.SharedOut)
+            drive.invalidate(*lists.distinct().toTypedArray())
+            for (item in moved) drive.changeOffline(item.uuid) { it.copy(parent = to) }
+            if (moved.isNotEmpty()) drive.sharing.propagateAfter(to, moved)
         }
-        drive.invalidate(*(items.map { Listing.Dir(it.parent) } + Listing.Dir(to) + Listing.SharedOut).distinct().toTypedArray())
-        if (moved.isNotEmpty()) drive.sharing.propagateAfter(to, moved)
         skipped
     }
 
     /**
      * A name for a new upload of [size] bytes into [parent]: [name] when it is free, null when a file with this
-     * name and size is there (the same file), else "name (n).ext" with the first free n.
+     * name and size is there (the same file, also under one of the next names), else "name (n).ext" with the first
+     * free n.
      */
     suspend fun freeName(parent: String, name: String, size: Long): String? = drive.guard {
         val ring = drive.keys()
         suspend fun existing(n: String): String? =
             api.post("/v3/file/exists", JSONObject().put("nameHashed", ring.hashName(n)).put("parent", parent))
                 .takeIf { it.optBoolean("exists") }?.optString("uuid")?.takeIf { it.isNotEmpty() && it != "null" }
-        val first = existing(name) ?: return@guard name
-        if (size >= 0 && drive.item(first, folder = false)?.size == size) return@guard null
-        val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
-        for (n in 1..MAX_COPIES) {
-            val candidate = name.substring(0, dot) + " ($n)" + name.substring(dot)
-            if (existing(candidate) == null) return@guard candidate
+        for (n in 0..MAX_COPIES) {
+            val candidate = numbered(name, if (n == 0) "" else "$n")
+            val there = existing(candidate) ?: return@guard candidate
+            if (size >= 0 && drive.item(there, folder = false)?.size == size) return@guard null
         }
-        throw IOException("Too many files with this name")
+        numbered(name, Bytes.alnum(8))
     }
 
     suspend fun trash(items: List<Item>) = drive.guard {
-        drive.lock.write {
-            for (item in items) api.post(if (item.folder) "/v3/dir/trash" else "/v3/file/trash", JSONObject().put("uuid", item.uuid))
+        try {
+            drive.lock.write {
+                for (item in items) api.post(if (item.folder) "/v3/dir/trash" else "/v3/file/trash", JSONObject().put("uuid", item.uuid))
+            }
+        } finally {
+            drive.invalidate(null)
         }
-        drive.invalidate(null)
     }
 
     /** Puts trashed items back where they were. */
     suspend fun restore(items: List<Item>) = drive.guard {
-        drive.lock.write {
-            for (item in items) api.post(if (item.folder) "/v3/dir/restore" else "/v3/file/restore", JSONObject().put("uuid", item.uuid))
+        val restored = ArrayList<Item>()
+        try {
+            drive.lock.write {
+                for (item in items) {
+                    try {
+                        api.post(if (item.folder) "/v3/dir/restore" else "/v3/file/restore", JSONObject().put("uuid", item.uuid))
+                    } catch (e: ApiException) {
+                        if (e.code !in NOT_IN_TRASH) throw e // a second try after an error: it is restored already
+                    }
+                    restored += item
+                }
+            }
+        } finally {
+            drive.invalidate(null)
+            // The answer has no parent: read each item again, so that shares and links of its folder get it (F-63).
+            for (item in restored) {
+                val back = try {
+                    drive.item(item.uuid, item.folder)
+                } catch (_: ApiException) {
+                    null
+                } catch (_: IOException) {
+                    // No network: each next item would wait for its retries too.
+                    drive.warn(Sharing.MISSED)
+                    break
+                } ?: continue
+                drive.sharing.propagateAfter(back.parent, listOf(back))
+            }
         }
-        // The answer has no parent: read each item again, so that shares and links of its folder get it (F-63).
-        for (item in items) {
-            val back = runCatching { drive.item(item.uuid, item.folder) }.getOrNull() ?: continue
-            drive.sharing.propagateAfter(back.parent, listOf(back))
-        }
-        drive.invalidate(null)
     }
 
     suspend fun deleteForever(items: List<Item>) = drive.guard {
-        drive.lock.write {
-            for (item in items) {
-                api.post(if (item.folder) "/v3/dir/delete/permanent" else "/v3/file/delete/permanent", JSONObject().put("uuid", item.uuid))
+        try {
+            drive.lock.write {
+                for (item in items) {
+                    api.post(if (item.folder) "/v3/dir/delete/permanent" else "/v3/file/delete/permanent", JSONObject().put("uuid", item.uuid))
+                }
             }
+        } finally {
+            drive.invalidate(Listing.Trash)
         }
-        drive.invalidate(Listing.Trash)
     }
 
     suspend fun emptyTrash() = drive.guard {
@@ -139,18 +174,41 @@ class Ops internal constructor(private val drive: Drive) {
         drive.invalidate(Listing.Trash)
     }
 
-    suspend fun favorite(item: Item, value: Boolean) = drive.guard {
-        drive.lock.write {
-            api.post(
-                "/v3/item/favorite",
-                JSONObject().put("uuid", item.uuid).put("type", if (item.folder) "folder" else "file").put("value", if (value) 1 else 0),
-            )
+    suspend fun favorite(items: List<Item>, value: Boolean) = drive.guard {
+        try {
+            drive.lock.write {
+                for (item in items) {
+                    api.post(
+                        "/v3/item/favorite",
+                        JSONObject().put("uuid", item.uuid).put("type", if (item.folder) "folder" else "file").put("value", if (value) 1 else 0),
+                    )
+                    drive.changeOffline(item.uuid) { it.copy(favorite = value) }
+                }
+            }
+        } finally {
+            val lists = items.map { Listing.Dir(it.parent) } + listOf(Listing.Favorites, Listing.Recents, Listing.Links)
+            drive.invalidate(*lists.distinct().toTypedArray())
         }
-        drive.invalidate(Listing.Dir(item.parent), Listing.Favorites, Listing.Recents)
+    }
+
+    /** The colour of a folder in all Filen apps (F-66): one of [COLORS]. */
+    suspend fun color(folder: Item, color: String) = drive.guard {
+        drive.lock.write { api.post("/v3/dir/color", JSONObject().put("uuid", folder.uuid).put("color", color)) }
+        drive.invalidate(Listing.Dir(folder.parent), Listing.Favorites, Listing.Links, Listing.SharedOut)
     }
 
     companion object {
+        /** The folder colours that every Filen app knows. */
+        val COLORS = listOf("default", "blue", "green", "purple", "red", "gray")
         private const val MAX_COPIES = 50
+        private val NOT_IN_TRASH = setOf("file_not_in_trash", "folder_not_in_trash")
+
+        /** "photo.jpg" and "2" give "photo (2).jpg"; an empty [mark] gives [name]. */
+        fun numbered(name: String, mark: String): String {
+            if (mark.isEmpty()) return name
+            val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
+            return name.substring(0, dot) + " ($mark)" + name.substring(dot)
+        }
 
         /**
          * The key of the per-file name, size and MIME fields (research F-43): `003` with the key bytes for v3

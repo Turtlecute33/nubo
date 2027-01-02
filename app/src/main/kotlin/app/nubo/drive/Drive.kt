@@ -17,6 +17,9 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+
+data class FolderSize(val size: Long, val files: Long, val folders: Long)
 
 /** Storage use and plan of the account. */
 data class Usage(val used: Long, val max: Long, val premium: Boolean)
@@ -116,6 +119,12 @@ class Drive(
     private suspend fun streamed(path: String, body: JSONObject, sections: Map<String, (JSONObject) -> Item?>): List<Item> =
         api.postLarge(path, body) { r -> runBlocking { Decode.stream(r, sections) } }
 
+    /** What an own [folder] holds, with all levels (research F-65). */
+    suspend fun folderSize(folder: String): FolderSize = guard {
+        val o = api.post("/v3/dir/size", JSONObject().put("uuid", folder).put("sharerId", 0).put("receiverId", 0).put("trash", 0))
+        FolderSize(o.optLong("size"), o.optLong("files"), o.optLong("folders"))
+    }
+
     suspend fun usage(): Usage = guard {
         val o = api.get("/v3/user/info")
         Usage(o.optLong("storageUsed"), o.optLong("maxStorage"), o.optInt("isPremium") == 1)
@@ -197,12 +206,23 @@ class Drive(
         }
     }
 
-    /** A server answer that says the session ended logs out the app. */
+    /** A server answer that says the session ended logs out the app, after a check ([Account.ended]). */
     internal suspend fun <T> guard(block: suspend () -> T): T = try {
         block()
     } catch (e: ApiException) {
-        if (e.sessionEnded) scope.launch { account.ended() }
+        if (e.sessionEnded) scope.launch { if (account.ended()) warn(e.userText) }
         throw e
+    }
+
+    /** The offline copy of [uuid], if there is one, gets the change of a write: the Offline list shows it. */
+    internal suspend fun changeOffline(uuid: String, change: (Item) -> Item) {
+        // The write on the server worked: a full disk must not make it look failed.
+        val changed = try {
+            offline.change(uuid, change)
+        } catch (_: IOException) {
+            false
+        }
+        if (changed) invalidate(Listing.Offline)
     }
 
     internal companion object {

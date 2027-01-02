@@ -39,6 +39,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -78,6 +79,7 @@ import app.nubo.ui.components.SheetAction
 import app.nubo.ui.components.userText
 import app.nubo.ui.nav.LocalNav
 import app.nubo.ui.nav.Route
+import app.nubo.ui.nav.Tab
 import app.nubo.util.Format
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -142,8 +144,12 @@ fun NotesScreen(isRoot: Boolean = false) {
     val haptics = LocalHapticFeedback.current
     val model = rememberNotes()
     var filter by rememberSaveable { mutableStateOf(NoteFilter.NOTES) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var searching by rememberSaveable { mutableStateOf(false) }
+    var query by NoteSearch::query
+    var searching by NoteSearch::open
+    DisposableEffect(Unit) {
+        // A note that opens on top and a tab change keep the search; Back out of the notes ends it.
+        onDispose { if (Tab.entries.none { Route.Notes in nav.stack(it) && (it != Tab.NOTES || app.prefs.value.notesTab) }) NoteSearch.clear() }
+    }
     var menu by remember { mutableStateOf<Note?>(null) }
     var creating by remember { mutableStateOf(false) }
     val all = model.notes
@@ -218,6 +224,18 @@ fun NotesScreen(isRoot: Boolean = false) {
         NewNoteDialog(onDismiss = { creating = false }) { title, type ->
             app.act { nav.go(Route.Note(app.notes.create(title, type).uuid)) }
         }
+    }
+}
+
+/** The search in the notes. In memory only: a search text does not go into the saved state (review 25). */
+internal object NoteSearch {
+    var query by mutableStateOf("")
+    var open by mutableStateOf(false)
+
+    /** Also at logout. */
+    fun clear() {
+        query = ""
+        open = false
     }
 }
 
@@ -339,7 +357,7 @@ internal fun NoteMenu(note: Note, onOpen: (() -> Unit)?, onDeleted: () -> Unit =
                     if (note.owner) {
                         if (note.archive) SheetAction(Icons.Unarchive, "Move out of the archive", tap { close(); app.act(done = "Moved out of the archive") { notes.restore(note) } })
                         else SheetAction(Icons.Archive, "Archive", tap { close(); app.act(done = "Archived", undo = { notes.restore(note) }) { notes.archive(note) } })
-                        SheetAction(Icons.Delete, "Move to trash", tap { close(); onDeleted(); app.act(done = "Moved to trash", undo = { notes.restore(note) }) { notes.trash(note) } }, destructive = true)
+                        SheetAction(Icons.Delete, "Move to trash", tap { close(); onDeleted(); app.act(done = "Moved to trash", undo = { notes.restore(note); if (note.archive) notes.archive(note) }) { notes.trash(note) } }, destructive = true)
                     } else {
                         SheetAction(Icons.Logout, "Leave this shared note", tap { leaving = true }, destructive = true)
                     }
@@ -348,7 +366,7 @@ internal fun NoteMenu(note: Note, onOpen: (() -> Unit)?, onDeleted: () -> Unit =
         }
     }
     if (renaming) {
-        NameDialog("Rename note", note.title, "Rename", { t -> app.act { notes.rename(note, t) } }, { renaming = false; close() }, valid = ::validTitle)
+        NameDialog("Rename note", note.title, "Rename", { t -> app.act { notes.rename(note, t) } }, { renaming = false; close() }, problem = { if (validTitle(it)) null else "" })
     }
     if (typing) TypeDialog(note.type, onDismiss = { typing = false; close() }, onPick = retype)
     if (deleting) {

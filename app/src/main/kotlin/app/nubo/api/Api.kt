@@ -15,6 +15,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * A failed API call. [code] is the server's error code ("enter_2fa", "api_key_not_found", …). The server text
@@ -32,7 +33,7 @@ class ApiException(val code: String, val http: Int) : IOException("Filen error $
         get() = when {
             code == "enter_2fa" -> "Enter the code from your authenticator app"
             code == "wrong_2fa" || code == "invalid_2fa" -> "The two-factor code is wrong"
-            code == "email_or_password_wrong" || code == "invalid_params" && http == 400 -> "The email or the password is wrong"
+            code == "email_or_password_wrong" -> "The email or the password is wrong"
             code == "account_not_activated" || code == "email_not_activated" -> "Activate the account from the email that Filen sent"
             code == "account_locked" || code == "too_many_requests" || code == "rate_limited" || http == 429 -> "Too many tries. Wait a few minutes."
             code == "storage_limit_reached" || code == "max_storage_reached" -> "Your Filen storage is full"
@@ -60,6 +61,10 @@ class Api(private val transport: Transport, @Volatile var key: String? = null) {
     private val uploads = Semaphore(MAX_UPLOADS)
     private val downloads = Semaphore(MAX_DOWNLOADS)
 
+    /** The chunk hosts that worked in this process, and the ones to skip until a time ([spread]). */
+    private val worked: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val skipped = ConcurrentHashMap<String, Long>()
+
     /** The same transport with another API key: a login checks a new key before the app uses it. */
     fun withKey(key: String) = Api(transport, key)
 
@@ -73,6 +78,18 @@ class Api(private val transport: Transport, @Volatile var key: String? = null) {
         call("POST", GATEWAY + path, body.toString().encodeToByteArray(), retry)
 
     suspend fun get(path: String): JSONObject = call("GET", GATEWAY + path, null)
+
+    /**
+     * True when the server refuses [key] itself. Filen gives the code for an ended session also for other refusals:
+     * a share with a user who is not a contact (issue 1). A logout deletes the offline files, so ask first. No clear
+     * answer (no network, a busy server) is not an ended session.
+     */
+    suspend fun keyRefused(): Boolean = try {
+        get("/v3/user/info")
+        false
+    } catch (e: IOException) {
+        e is ApiException && e.sessionEnded
+    }
 
     /** Like [get], for an answer whose `data` is an array (notes, chats, contacts). */
     suspend fun getArray(path: String): org.json.JSONArray = callRaw("GET", GATEWAY + path, null).optJSONArray("data") ?: org.json.JSONArray()
@@ -114,18 +131,44 @@ class Api(private val transport: Transport, @Volatile var key: String? = null) {
             "Content-Type" to "application/octet-stream",
         )
         val o = uploads.withPermit {
-            retrying { attempt -> parse(transport.send("POST", "${host(INGESTS, uuid, index, attempt)}/v3/upload?$q", headers, data)) }
+            spread(INGESTS, uuid, index) { host -> parse(transport.send("POST", "$host/v3/upload?$q", headers, data)) }
         }.optJSONObject("data") ?: JSONObject()
         return o.optText("region") to o.optText("bucket")
     }
 
-    /** Downloads one encrypted chunk (at most 1 MiB + nonce + tag). No API key: the chunk is useless without the file key. */
-    suspend fun downloadChunk(region: String, bucket: String, uuid: String, index: Int): ByteArray = downloads.withPermit {
-        retrying { attempt ->
+    /**
+     * Downloads one encrypted chunk (at most 1 MiB + nonce + tag). No API key: the chunk is useless without the file key.
+     * [urgent]: a viewer or a thumbnail waits for it, so it does not queue behind the chunks of the transfers.
+     */
+    suspend fun downloadChunk(region: String, bucket: String, uuid: String, index: Int, urgent: Boolean = false): ByteArray {
+        suspend fun fetch() = spread(EGESTS, uuid, index) { host ->
             // 2 MiB: a v1 chunk can be base64 text, about 1.4 MB for 1 MiB of data (research F-54, F-56).
-            val r = transport.send("GET", "${host(EGESTS, uuid, index, attempt)}/${enc(region)}/${enc(bucket)}/${enc(uuid)}/$index", maxBytes = 2 * CHUNK)
+            val r = transport.send("GET", "$host/${enc(region)}/${enc(bucket)}/${enc(uuid)}/$index", maxBytes = 2 * CHUNK)
             if (r.code != 200) throw ApiException("chunk_${r.code}", r.code)
             r.body
+        }
+        return if (urgent) fetch() else downloads.withPermit { fetch() }
+    }
+
+    /**
+     * One chunk request on the host of [host]. A network can block the extra domains and drop the packets: then each
+     * first try waits for the idle limit. So a host that never worked, and whose chunk then works on the main host, is
+     * not used for [SKIP_NS]. A host that worked before only had a bad moment.
+     */
+    private suspend fun <T> spread(hosts: List<String>, uuid: String, index: Int, send: suspend (host: String) -> T): T {
+        var failed: String? = null
+        return retrying { attempt ->
+            val host = host(hosts, uuid, index, attempt).takeIf { h -> skipped[h].let { it == null || System.nanoTime() - it > SKIP_NS } } ?: hosts[0]
+            try {
+                send(host).also {
+                    worked += host
+                    skipped.remove(host)
+                    failed?.let { bad -> if (bad !in worked) skipped[bad] = System.nanoTime() }
+                }
+            } catch (e: IOException) {
+                if (e !is ApiException && host != hosts[0]) failed = host
+                throw e
+            }
         }
     }
 
@@ -140,8 +183,8 @@ class Api(private val transport: Transport, @Volatile var key: String? = null) {
     }
 
     /**
-     * The only retry of the app (review 45): network errors and 5xx/429 get two more tries with a short wait; API
-     * errors and a too large answer (review 65) do not.
+     * The only retry of the app (review 45): network errors, 5xx and rate limits get two more tries with a short wait;
+     * other API errors and a too large answer (review 65) do not.
      */
     private suspend fun <T> retrying(block: suspend (attempt: Int) -> T): T {
         var attempt = 0
@@ -149,7 +192,7 @@ class Api(private val transport: Transport, @Volatile var key: String? = null) {
             try {
                 return block(attempt)
             } catch (e: IOException) {
-                val again = e !is Transport.TooLarge && (e !is ApiException || e.http >= 500 || e.http == 429)
+                val again = e !is Transport.TooLarge && (e !is ApiException || e.transient)
                 if (!again || ++attempt > 2) throw e
                 delay(700L * attempt * attempt)
             }
@@ -161,6 +204,9 @@ class Api(private val transport: Transport, @Volatile var key: String? = null) {
         const val CHUNK = 1024 * 1024
         const val MAX_UPLOADS = 16
         const val MAX_DOWNLOADS = 32
+
+        /** One hour: a short gap at the start of a process can look like a blocked host. */
+        private const val SKIP_NS = 3_600_000_000_000L
 
         /**
          * The upload and download hosts of Filen (research F-13, F-14). The first one is the main host. Each domain has

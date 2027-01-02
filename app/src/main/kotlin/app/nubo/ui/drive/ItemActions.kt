@@ -18,7 +18,6 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,11 +45,11 @@ import app.nubo.ui.share.LinkSheet
 import app.nubo.ui.share.ShareSheet
 import app.nubo.ui.viewer.Viewers
 import app.nubo.util.Debounce
-import kotlinx.coroutines.CoroutineScope
+import java.io.IOException
 
 /** What the item menu and the selection bar can do, and the dialogs and sheets they open. One per screen. */
 @Stable
-class ItemActions(private val app: NuboApp, private val nav: Navigator, private val scope: CoroutineScope, private val context: Context) {
+class ItemActions(private val app: NuboApp, private val nav: Navigator, private val context: Context) {
     var menu by mutableStateOf<Item?>(null)
     var renaming by mutableStateOf<Item?>(null)
     var moving by mutableStateOf<List<Item>>(emptyList())
@@ -59,6 +58,10 @@ class ItemActions(private val app: NuboApp, private val nav: Navigator, private 
     var linking by mutableStateOf<Item?>(null)
     var sharing by mutableStateOf<Item?>(null)
     var leaving by mutableStateOf<Item?>(null)
+    var details by mutableStateOf<Item?>(null)
+
+    /** For a screen that does not follow the listings (search): each item after its change, or null when it is gone. */
+    var onChanged: (uuid: String, item: Item?) -> Unit = { _, _ -> }
     private val chooser = Debounce()
 
     /**
@@ -81,21 +84,44 @@ class ItemActions(private val app: NuboApp, private val nav: Navigator, private 
 
     fun offline(items: List<Item>) = app.transfers.keepOffline(items)
 
-    fun removeOffline(item: Item) = run { app.offline.remove(item.uuid); app.drive.invalidate(Listing.Offline) }
+    fun removeOffline(items: List<Item>) = run {
+        items.forEach { app.offline.remove(it.uuid) }
+        app.drive.invalidate(Listing.Offline)
+    }
 
-    fun favorite(item: Item) = run { app.drive.ops.favorite(item, !item.favorite) }
+    fun favorite(items: List<Item>, value: Boolean) = run {
+        app.drive.ops.favorite(items, value)
+        items.forEach { onChanged(it.uuid, it.copy(favorite = value)) }
+    }
 
-    fun rename(item: Item, name: String) = run { app.drive.ops.rename(item, name) }
+    fun rename(item: Item, name: String) = run { onChanged(item.uuid, app.drive.ops.rename(item, name)) }
+
+    /** Opens the folder that holds [item]: from search, Recents, Favourites, … */
+    fun showFolder(item: Item) {
+        val from = nav.current
+        run {
+            val name = if (item.parent == app.drive.root) "Drive" else app.drive.item(item.parent, folder = true)?.name ?: throw IOException("The folder is not there any more")
+            // The user can be on another screen when the name comes.
+            if (nav.current == from) nav.go(Route.Folder(Listing.Dir(item.parent), name))
+        }
+    }
 
     fun move(items: List<Item>, to: String) = run {
         val skipped = app.drive.ops.move(items, to)
+        if (skipped == 0) items.forEach { onChanged(it.uuid, it.copy(parent = to)) }
         if (skipped > 0) app.messenger.show("$skipped ${if (skipped == 1) "item has" else "items have"} a name that is in that folder")
     }
 
     fun trash(items: List<Item>) = run(
         done = if (items.size == 1) "Moved to trash" else "${items.size} items moved to trash",
-        undo = { app.drive.ops.restore(items) },
-    ) { app.drive.ops.trash(items) }
+        undo = {
+            app.drive.ops.restore(items)
+            items.forEach { onChanged(it.uuid, it) }
+        },
+    ) {
+        app.drive.ops.trash(items)
+        items.forEach { onChanged(it.uuid, null) }
+    }
 
     fun restore(items: List<Item>) = run(done = "Restored") { app.drive.ops.restore(items) }
 
@@ -110,13 +136,15 @@ class ItemActions(private val app: NuboApp, private val nav: Navigator, private 
 fun rememberItemActions(): ItemActions {
     val context = LocalContext.current
     val nav = LocalNav.current
-    val scope = rememberCoroutineScope()
-    return remember { ItemActions(context.app, nav, scope, context) }
+    return remember { ItemActions(context.app, nav, context) }
 }
 
-/** The item menu (a bottom sheet) and every dialog of [actions]. [listing] decides which actions show. */
+/**
+ * The item menu (a bottom sheet) and every dialog of [actions]. [listing] decides which actions show. [onConfirmed]:
+ * the user confirmed a write of the selected items.
+ */
 @Composable
-fun ItemActionsHost(actions: ItemActions, listing: Listing) {
+fun ItemActionsHost(actions: ItemActions, listing: Listing, onConfirmed: () -> Unit = {}) {
     val app = LocalContext.current.app
     val offline by app.offline.uuids.collectAsStateWithLifecycle()
     actions.menu?.let { item ->
@@ -131,7 +159,7 @@ fun ItemActionsHost(actions: ItemActions, listing: Listing) {
             title = if (items.size == 1) "Move “${items[0].name}”" else "Move ${items.size} items",
             confirm = "Move here",
             exclude = items.filter { it.folder }.map { it.uuid }.toSet(),
-            onPick = { uuid, _ -> actions.move(items, uuid) },
+            onPick = { uuid, _ -> actions.move(items, uuid); onConfirmed() },
             onDismiss = { actions.moving = emptyList() },
         )
     }
@@ -141,7 +169,7 @@ fun ItemActionsHost(actions: ItemActions, listing: Listing) {
             title = if (items.size == 1) "Move “${items[0].name}” to the trash?" else "Move ${items.size} items to the trash?",
             text = "You can restore items from the trash.",
             confirm = "Move to trash",
-            onConfirm = { actions.trash(items) },
+            onConfirm = { actions.trash(items); onConfirmed() },
             onDismiss = { actions.trashing = emptyList() },
         )
     }
@@ -152,7 +180,7 @@ fun ItemActionsHost(actions: ItemActions, listing: Listing) {
             text = "This cannot be undone.",
             confirm = "Delete",
             destructive = true,
-            onConfirm = { actions.deleteForever(items) },
+            onConfirm = { actions.deleteForever(items); onConfirmed() },
             onDismiss = { actions.deleting = emptyList() },
         )
     }
@@ -167,6 +195,7 @@ fun ItemActionsHost(actions: ItemActions, listing: Listing) {
             onDismiss = { actions.leaving = null },
         )
     }
+    actions.details?.let { DetailsSheet(it) { actions.details = null } }
     actions.linking?.let { LinkSheet(it) { actions.linking = null } }
     actions.sharing?.let { ShareSheet(it) { actions.sharing = null } }
 }
@@ -192,6 +221,7 @@ private fun ItemMenu(item: Item, listing: Listing, offline: Boolean, a: ItemActi
             when {
                 trash -> {
                     SheetAction(Icons.SettingsBackupRestore, "Restore", act { a.restore(listOf(item)) })
+                    if (!item.folder) SheetAction(Icons.Download, "Download", act { a.download(listOf(item)) })
                     SheetAction(Icons.DeleteForever, "Delete for ever", act { a.deleting = listOf(item) }, destructive = true)
                 }
                 else -> {
@@ -200,16 +230,20 @@ private fun ItemMenu(item: Item, listing: Listing, offline: Boolean, a: ItemActi
                     // A folder downloads through the own-drive tree; shared and link folders open to download files.
                     if (!item.folder || own) SheetAction(Icons.Download, "Download", act { a.download(listOf(item)) })
                     if (!item.folder && loggedIn && listing != Listing.Offline) {
-                        if (offline) SheetAction(Icons.OfflinePinFill, "Remove offline copy", act { a.removeOffline(item) })
+                        if (offline) SheetAction(Icons.OfflinePinFill, "Remove offline copy", act { a.removeOffline(listOf(item)) })
                         else SheetAction(Icons.OfflinePin, "Keep offline", act { a.offline(listOf(item)) })
                     }
-                    if (listing == Listing.Offline) SheetAction(Icons.OfflinePinFill, "Remove offline copy", act { a.removeOffline(item) })
+                    if (listing == Listing.Offline) SheetAction(Icons.OfflinePinFill, "Remove offline copy", act { a.removeOffline(listOf(item)) })
                     if (own) {
                         SheetAction(Icons.Link, "Public link", act { a.linking = item })
                         SheetAction(Icons.Group, "Share with Filen users", act { a.sharing = item })
-                        SheetAction(if (item.favorite) Icons.StarFill else Icons.Star, if (item.favorite) "Remove from favourites" else "Add to favourites", act { a.favorite(item) })
+                        SheetAction(if (item.favorite) Icons.StarFill else Icons.Star, if (item.favorite) "Remove from favourites" else "Add to favourites", act { a.favorite(listOf(item), !item.favorite) })
                         SheetAction(Icons.DriveFileRenameOutline, "Rename", act { a.renaming = item })
                         SheetAction(Icons.DriveFileMove, "Move", act { a.moving = listOf(item) })
+                    }
+                    if (own && item.parent.isNotEmpty() && listing !is Listing.Dir) SheetAction(Icons.Folder, "Show in folder", act { a.showFolder(item) })
+                    SheetAction(Icons.Info, "Details", act { a.details = item })
+                    if (own) {
                         SheetAction(Icons.Delete, "Move to trash", act { a.trashing = listOf(item) }, destructive = true)
                     }
                     if (item.source is Source.SharedIn && listing == Listing.SharedIn) {

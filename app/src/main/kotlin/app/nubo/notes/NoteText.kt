@@ -109,10 +109,21 @@ object NoteText {
     fun convert(content: String, from: NoteType?, to: NoteType): String = when {
         from == to -> content
         to == NoteType.CHECKLIST -> writeChecklist(content.lines().map { it.trim() }.filter { it.isNotEmpty() }.map { Check(it, false) }.ifEmpty { listOf(Check("", false)) })
-        from == NoteType.CHECKLIST -> parseChecklist(content).joinToString("\n") { it.text }
+        from == NoteType.CHECKLIST -> parseChecklist(content).ifEmpty { null }?.joinToString("\n") { it.text } ?: loose(content)
         from == NoteType.RICH -> plain(content)
         else -> content
     }
+
+    /**
+     * The rows of a checklist note for the editor, at least one. The official apps can change the type of a note and
+     * keep its content: text or paragraphs with no list become one row for each line, so that no edit erases them.
+     */
+    fun rows(content: String): List<Check> = parseChecklist(content)
+        .ifEmpty { loose(content).lines().map { it.trim() }.filter { it.isNotEmpty() }.map { Check(it, false) } }
+        .ifEmpty { listOf(Check("", false)) }
+
+    /** The text of a "checklist" with no list in it: HTML paragraphs as lines, plain text as it is. */
+    private fun loose(content: String): String = if (BLOCK_END in content || BR in content) plain(content) else content
 
     /** [text] cut to [max] UTF-16 units, never inside a surrogate pair (N-54). */
     fun cut(text: String, max: Int): String {
@@ -137,13 +148,14 @@ object NoteText {
 
     private fun codePoint(c: Int): String? = if (c != 0 && Character.isValidCodePoint(c)) String(Character.toChars(c)) else null
 
-    private val LIST_TAG = Regex("""<(/?)(ul|ol|li)\b([^>]*)>""", RegexOption.IGNORE_CASE)
+    // No '<' inside a tag: with "[^>]*", a hostile note of 100,000 '<' takes seconds (each one reads to the end).
+    private val LIST_TAG = Regex("""<(/?)(ul|ol|li)\b([^<>]*)>""", RegexOption.IGNORE_CASE)
     private val CHECKED = Regex("""data-checked\s*=\s*["']?(true|false)""", RegexOption.IGNORE_CASE)
-    private val TAG = Regex("<[^>]*>")
+    private val TAG = Regex("<[^<>]*>")
     private val ENTITY = Regex("&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z]{2,8});")
     private val NAMED = mapOf("amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"", "apos" to "'", "nbsp" to " ")
     private val EMPTY_P = Regex("""<p>\s*<br\s*/?>\s*</p>""", RegexOption.IGNORE_CASE)
     private val BLOCK_END = Regex("</(p|h[1-6]|blockquote|pre|div|li)>", RegexOption.IGNORE_CASE)
     private val BR = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
-    private val LI_START = Regex("""<li\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val LI_START = Regex("""<li\b[^<>]*>""", RegexOption.IGNORE_CASE)
 }

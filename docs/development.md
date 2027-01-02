@@ -63,9 +63,9 @@ Run the JVM tests, lint and the two builds:
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease
 ```
 
-The tests (93) cover the crypto against the known-answer values of the Filen SDK, the v2 login with
+The tests (106) cover the crypto against the known-answer values of the Filen SDK, the v2 login with
 two-factor codes against a scripted server, the download order, size and hash checks, the download
-window, the host of each chunk, the chunk count, name rules, item decoding, sort order, the settings
+window, the host of each chunk, a lost network, the progress of a batch, the chunk count, name rules, item decoding, sort order, the settings
 file, link URLs and link passwords, the retry rule, the error texts, camera upload errors, search,
 the viewer cache, the note and chat encryption, the checklist format, note previews, the unread rule
 of chats, the camera upload status file and the document IDs of the file picker.
@@ -75,4 +75,4 @@ tested: login, upload (empty, exactly 1 MiB and larger files), a download with t
 as the source, a share of three files from another app, new folder, rename, trash, undo and
 restore, search, offline files, and all viewers. The results are in
 [research/device-test.md](research/device-test.md). The reviews of the code are in
-[review/](review/).
+[review/](review/); the newest one tells what was tested on an emulator.

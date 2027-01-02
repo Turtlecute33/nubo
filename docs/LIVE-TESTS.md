@@ -57,7 +57,8 @@ files.
 1. Make a public link of a file and of a folder, open both in a browser (logged out of Filen).
 2. Add a password and an expiry. Remove the link.
 3. Open a public link in Nubo (share it to the app, or Home › Open link).
-4. Share a folder with a second Filen account, open it there, stop sharing.
+4. Share a folder with a second Filen account that is not a contact: the sheet does not offer it. Send a contact
+   request from the sheet and accept it in the other account. Then share, open the folder there, stop sharing.
 
 ## 7. Other Filen apps (account versions 1, 2 and 3 when you have them)
 
@@ -92,7 +93,9 @@ files.
     Rename it on the phone.", and "Try again" does not send it. Rename it: "Try again" uploads it.
 11. Flight mode on, take 3 photos. Expected: "3 waiting" under Camera upload. Flight mode off: they
     upload and the count goes.
-12. At each step: you can tell what uploaded, what waits and what needs you.
+12. Turn camera upload off and on with "All photos on this phone". Expected: the photos from before the first start
+    upload too, and nothing is there two times.
+13. At each step: you can tell what uploaded, what waits and what needs you.
 
 ## 9. Security
 

@@ -15,6 +15,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.maxLengthTrim
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -26,6 +30,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -46,8 +51,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.InterceptPlatformTextInput
 import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.editableText
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,6 +65,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import app.nubo.api.ApiException
+import app.nubo.drive.NameRules
+import app.nubo.drive.WriteLock
+import app.nubo.net.Transport
 import java.io.IOException
 import java.security.GeneralSecurityException
 
@@ -71,7 +84,7 @@ fun userText(e: Throwable): String = when (e) {
  * no text (review 70).
  */
 private fun ownText(e: IOException): String? = e.message?.takeIf {
-    (e.javaClass == IOException::class.java || e is app.nubo.net.Transport.TooLarge) &&
+    (e.javaClass == IOException::class.java || e is Transport.TooLarge || e is WriteLock.Busy) &&
         it.length < 80 && it != e.cause?.toString() && !SYSTEM_TEXT.containsMatchIn(it)
 }
 
@@ -98,6 +111,39 @@ fun PrivateTextInput(content: @Composable () -> Unit) = InterceptPlatformTextInp
     content = content,
 )
 
+/**
+ * A field for a password: hidden unless [shown], with no copy or cut, and a keyboard that does not learn. Make [state]
+ * with `remember { TextFieldState() }`: the saveable form would put the password into the saved state. Accessibility
+ * services get dots too: the secure field of Compose 1.13 gives them the plain password.
+ */
+@Composable
+fun PasswordField(
+    state: TextFieldState,
+    label: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shown: Boolean = false,
+    error: Boolean = false,
+    support: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    imeAction: ImeAction = ImeAction.Done,
+    onGo: (() -> Unit)? = null,
+) = PrivateTextInput {
+    OutlinedSecureTextField(
+        state = state,
+        modifier = modifier.semantics { if (!shown) editableText = AnnotatedString("•".repeat(state.text.length)) },
+        enabled = enabled,
+        label = { Text(label) },
+        trailingIcon = trailing,
+        supportingText = support?.let { { Text(it) } },
+        isError = error,
+        inputTransformation = InputTransformation.maxLengthTrim(1024),
+        textObfuscationMode = if (shown) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = imeAction),
+        onKeyboardAction = { default -> if (onGo != null) onGo() else default() },
+    )
+}
+
 /** The title of a group of list rows. [inset] is the left margin: 16 dp on a screen, 24 dp in a sheet. */
 @Composable
 fun SectionHeader(text: String, modifier: Modifier = Modifier, inset: Dp = 16.dp) {
@@ -105,7 +151,7 @@ fun SectionHeader(text: String, modifier: Modifier = Modifier, inset: Dp = 16.dp
         text,
         style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.primary,
-        modifier = modifier.padding(start = inset, end = inset, top = 20.dp, bottom = 6.dp),
+        modifier = modifier.semantics { heading() }.padding(start = inset, end = inset, top = 20.dp, bottom = 6.dp),
     )
 }
 
@@ -254,7 +300,8 @@ fun ConfirmDialog(
 
 /**
  * One text field in a dialog: a new folder name, a rename, a note title. The name part before the extension is
- * selected. [valid] is the rule for the trimmed text: a file name by default.
+ * selected. [problem] gives the reason why the trimmed text is not valid, or null: the rules of Filen for a file name
+ * by default. An empty reason only stops the confirm button.
  */
 @Composable
 fun NameDialog(
@@ -263,14 +310,14 @@ fun NameDialog(
     confirm: String,
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit,
-    valid: (String) -> Boolean = { it.isNotEmpty() && it != "." && it != ".." && '/' !in it && it.length <= 255 },
+    problem: (String) -> String? = NameRules::problem,
 ) {
     val stem = initial.lastIndexOf('.').takeIf { it > 0 } ?: initial.length
     var value by remember { mutableStateOf(TextFieldValue(initial, TextRange(0, stem))) }
     val focus = remember { FocusRequester() }
     val name = value.text.trim()
-    val valid = valid(name)
-    val submit = { if (valid) { onDismiss(); onConfirm(name) } }
+    val bad = problem(name)
+    val submit = { if (bad == null) { onDismiss(); onConfirm(name) } }
     LaunchedEffect(Unit) { focus.requestFocus() }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -282,14 +329,15 @@ fun NameDialog(
                     value = value,
                     onValueChange = { value = it },
                     singleLine = true,
-                    isError = value.text.isNotEmpty() && !valid,
+                    isError = value.text.isNotEmpty() && bad != null,
+                    supportingText = bad?.takeIf { value.text.isNotEmpty() && it.isNotEmpty() }?.let { { Text(it) } },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submit() }),
                     modifier = Modifier.fillMaxWidth().focusRequester(focus),
                 )
             }
         },
-        confirmButton = { TextButton(onClick = submit, enabled = valid) { Text(confirm) } },
+        confirmButton = { TextButton(onClick = submit, enabled = bad == null) { Text(confirm) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

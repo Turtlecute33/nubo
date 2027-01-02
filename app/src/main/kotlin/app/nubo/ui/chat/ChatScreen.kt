@@ -79,6 +79,30 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
+/** What the composer of one chat holds. */
+@Stable
+internal class ChatDraft {
+    val message = TextFieldState()
+
+    /** The new text of [editing]. */
+    val edit = TextFieldState()
+    var editing by mutableStateOf<Message?>(null)
+    var replyTo by mutableStateOf<Message?>(null)
+
+    /** Here and not in the screen: a new screen of the same chat must not send the same text again. */
+    var sending by mutableStateOf(false)
+}
+
+/** The composer of each chat: a rotation, the app lock or a failed send must not lose its text. In memory only. */
+internal object ChatDrafts {
+    private val map = HashMap<String, ChatDraft>()
+
+    fun get(chat: String): ChatDraft = map.getOrPut(chat) { ChatDraft() }
+
+    /** At logout. */
+    fun clear() = map.clear()
+}
+
 /**
  * One open chat: the messages (oldest first), older pages on scroll, and the composer. Sends run in the app scope:
  * Back must not stop one halfway. DESIGN §13.
@@ -95,20 +119,24 @@ class ChatModel(private val app: NuboApp, private val uuid: String, private val 
         private set
     var loadingOlder by mutableStateOf(false)
         private set
-    var sending by mutableStateOf(false)
-        private set
     private var end = false
 
-    var replyTo by mutableStateOf<Message?>(null)
-    var editing by mutableStateOf<Message?>(null)
+    private val draft = ChatDrafts.get(uuid)
+    var sending by draft::sending
         private set
-    val input = TextFieldState()
+    var replyTo by draft::replyTo
+        private set
+    var editing by draft::editing
+        private set
+
+    /** The text of the composer: the new message, or the message that the user edits. */
+    val input: TextFieldState get() = if (editing != null) draft.edit else draft.message
 
     suspend fun load() {
         error = null
         try {
             val c = conversation ?: app.chats.conversations().firstOrNull { it.uuid == uuid }?.also { conversation = it } ?: throw ApiException("file_not_found", 404)
-            merge(app.chats.messages(c))
+            if (c.key != null) merge(app.chats.messages(c)) // else the screen tells that it cannot decrypt the chat
             loaded = true
             runCatching { app.chats.markRead(c) }
         } catch (e: CancellationException) {
@@ -118,9 +146,11 @@ class ChatModel(private val app: NuboApp, private val uuid: String, private val 
         }
     }
 
-    /** Reads the newest page again and the chat (its name can change). New messages of others are read now. */
+    /** Reads the newest page again, and takes the chat from the last list. New messages of others are read now. */
     suspend fun poll() {
-        val c = conversation ?: return load()
+        val c = conversation
+        if (c == null || !loaded) return load()
+        if (c.key == null) return
         val fresh = runCatching { merge(app.chats.messages(c)) }.getOrDefault(false)
         app.chats.find(uuid)?.let { conversation = it }
         if (fresh) runCatching { app.chats.markRead(c) }
@@ -134,8 +164,10 @@ class ChatModel(private val app: NuboApp, private val uuid: String, private val 
         loadingOlder = true
         scope.launch {
             try {
+                val older = app.chats.messages(c, oldest.sent)
+                // After the request: a poll can change the list meanwhile.
                 val have = messages.mapTo(HashSet()) { it.uuid }
-                val page = app.chats.messages(c, oldest.sent).filter { it.uuid !in have }
+                val page = older.filter { it.uuid !in have }
                 if (page.isEmpty()) end = true else messages = page + messages
             } catch (e: CancellationException) {
                 throw e
@@ -149,7 +181,8 @@ class ChatModel(private val app: NuboApp, private val uuid: String, private val 
 
     fun send() {
         val c = conversation ?: return
-        val text = input.text.toString().trim()
+        val field = input
+        val text = field.text.toString().trim()
         if (text.isEmpty() || sending) return
         sending = true
         val edit = editing
@@ -159,15 +192,15 @@ class ChatModel(private val app: NuboApp, private val uuid: String, private val 
                 if (edit != null) {
                     app.chats.edit(c, edit, text)
                     messages = messages.map { if (it.uuid == edit.uuid) it.copy(text = text, edited = true) else it }
-                    editing = null
+                    if (editing == edit) editing = null
                 } else {
                     val m = app.chats.send(c, text, reply)
                     messages = messages.filter { it.uuid != m.uuid } + m
                     if (replyTo == reply) replyTo = null
                 }
                 // Text that the user typed during the send stays.
-                if (input.text.toString().trim() == text) input.clearText()
-                runCatching { app.chats.markRead(c) }
+                if (field.text.toString().trim() == text) field.clearText()
+                app.scope.launch { runCatching { app.chats.markRead(c) } }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -186,11 +219,15 @@ class ChatModel(private val app: NuboApp, private val uuid: String, private val 
     fun startEdit(m: Message) {
         editing = m
         replyTo = null
-        input.setTextAndPlaceCursorAtEnd(m.text.orEmpty())
+        draft.edit.setTextAndPlaceCursorAtEnd(m.text.orEmpty())
+    }
+
+    fun startReply(m: Message) {
+        editing = null
+        replyTo = m
     }
 
     fun cancel() {
-        if (editing != null) input.clearText()
         editing = null
         replyTo = null
     }
@@ -201,14 +238,17 @@ class ChatModel(private val app: NuboApp, private val uuid: String, private val 
     }
 
     /**
-     * The newest page takes the place of its own time window; older loaded messages stay (C-43). Returns true when
-     * the page has a message of another user that was not here.
+     * The newest page takes the place of its own time window; older loaded messages stay, when the page reaches them
+     * (C-43). After a long time in the background it does not: then they go, and the scroll loads what is between.
+     * Returns true when the page has a message of another user that was not here.
      */
     private fun merge(page: List<Message>): Boolean {
         val have = messages.mapTo(HashSet()) { it.uuid }
         val from = page.firstOrNull()?.sent
         val fresh = page.mapTo(HashSet()) { it.uuid }
-        messages = if (from == null) emptyList() else messages.filter { it.sent < from && it.uuid !in fresh } + page
+        val reaches = page.any { it.uuid in have }
+        if (!reaches) end = false
+        messages = if (from == null) emptyList() else messages.filter { reaches && it.sent < from && it.uuid !in fresh } + page
         return page.any { !it.mine && it.uuid !in have }
     }
 }
@@ -240,6 +280,17 @@ fun ChatScreen(uuid: String) {
     }
     val c = model.conversation
     val messages = model.messages
+    // The list keeps its place when a message comes: go to an own message, and to others when the end showed.
+    val newest = messages.lastOrNull()
+    var seen by remember(model) { mutableStateOf<String?>(null) }
+    LaunchedEffect(newest?.uuid) {
+        if (seen != null && newest != null) {
+            // The place of the message that was the newest: that many messages came after it.
+            val at = messages.indexOfLast { it.uuid == seen }
+            if (newest.mine || at < 0 || list.firstVisibleItemIndex <= messages.lastIndex - at) list.animateScrollToItem(0)
+        }
+        seen = newest?.uuid
+    }
     val group = (c?.others?.size ?: 0) > 1
 
     Scaffold(
@@ -387,7 +438,7 @@ private fun MessageMenu(m: Message, model: ChatModel, close: () -> Unit) {
                 Text(m.text ?: "Cannot decrypt this message", style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 12.dp))
                 HorizontalDivider()
                 if (m.text != null) {
-                    SheetAction(Icons.Reply, "Reply", tap { close(); model.replyTo = m })
+                    SheetAction(Icons.Reply, "Reply", tap { close(); model.startReply(m) })
                     // A sensitive clip that the app clears again (DESIGN §7).
                     SheetAction(Icons.ContentCopy, "Copy", tap { close(); SecretClip.copy(context, "Message", m.text) })
                 }

@@ -27,10 +27,10 @@ fun interface ChunkSource {
  * when the uploader wrote one. Decrypted data stays in memory or goes to the caller's stream.
  */
 class Content(private val api: Api, private val local: ChunkSource) {
-    /** One decrypted chunk. */
-    suspend fun chunk(item: Item, index: Int): ByteArray {
+    /** One decrypted chunk. [urgent]: for a viewer, see [Api.downloadChunk]. */
+    suspend fun chunk(item: Item, index: Int, urgent: Boolean = true): ByteArray {
         require(!item.folder && index in 0 until item.chunks)
-        return decrypt(item, local.encrypted(item, index) ?: api.downloadChunk(item.region, item.bucket, item.uuid, index))
+        return decrypt(item, local.encrypted(item, index) ?: api.downloadChunk(item.region, item.bucket, item.uuid, index, urgent))
     }
 
     /**
@@ -43,7 +43,7 @@ class Content(private val api: Api, private val local: ChunkSource) {
         // One array of the final size: no second copy of a large image in memory.
         val out = ByteArray(item.size.toInt())
         var at = 0
-        write(item, first = first, out = object : java.io.OutputStream() {
+        write(item, first = first, urgent = true, out = object : java.io.OutputStream() {
             override fun write(b: Int) = throw UnsupportedOperationException()
             override fun write(b: ByteArray, off: Int, len: Int) {
                 if (at + len > out.size) throw IOException("The file size does not match")
@@ -59,9 +59,9 @@ class Content(private val api: Api, private val local: ChunkSource) {
      * bytes done, on a background thread. Throws [GeneralSecurityException] when a chunk or the whole-file hash
      * does not match. The hash runs on [Dispatchers.Default]: the caller can be the main thread (review 42).
      */
-    suspend fun write(item: Item, out: OutputStream, first: ByteArray? = null, progress: (Long) -> Unit) = withContext(Dispatchers.Default) {
+    suspend fun write(item: Item, out: OutputStream, first: ByteArray? = null, urgent: Boolean = false, progress: (Long) -> Unit) = withContext(Dispatchers.Default) {
         val check = Check(item)
-        inOrder(chunkCount(item), { i -> if (i == 0 && first != null) first else chunk(item, i) }) { plain ->
+        inOrder(chunkCount(item), { i -> if (i == 0 && first != null) first else chunk(item, i, urgent) }) { plain ->
             withContext(Dispatchers.IO) { out.write(plain) }
             check.update(plain)
             progress(check.done)

@@ -1,5 +1,6 @@
 package app.nubo.ui.viewer
 
+import androidx.activity.compose.LocalActivity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.animation.AnimatedVisibility
@@ -49,6 +50,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import app.nubo.app
 import app.nubo.drive.Item
@@ -67,10 +70,14 @@ internal fun MediaPage(item: Item, video: Boolean, current: Boolean, chrome: Boo
     var attempt by remember { mutableIntStateOf(0) }
     // The place in the file, in saved state (only a number): a rotation goes on from it (review 51).
     var place by rememberSaveable { mutableIntStateOf(0) }
+    // The user or the background paused it: a rotation or an unlock must not start it again.
+    var paused by rememberSaveable { mutableStateOf(false) }
+    val activity = LocalActivity.current
     val player = remember(item.uuid, attempt) { Player(app, item, video, startAt = place) }
     DisposableEffect(player) { onDispose { player.release() } }
     LaunchedEffect(player) { snapshotFlow { player.position }.collect { place = it } }
-    LaunchedEffect(player, current) { if (current) player.prepare(play = true) else player.pause() }
+    LaunchedEffect(player, current) { if (current) player.prepare(play = !paused) else player.pause() }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { if (activity?.isChangingConfigurations != true) paused = true }
     LifecycleResumeEffect(player) { onPauseOrDispose { player.pause() } }
     LaunchedEffect(player, player.playing) {
         while (player.playing) {
@@ -102,7 +109,10 @@ internal fun MediaPage(item: Item, video: Boolean, current: Boolean, chrome: Boo
             enter = fadeIn(),
             exit = fadeOut(),
         ) {
-            Controls(player)
+            Controls(player) {
+                paused = player.playing
+                player.toggle()
+            }
         }
     }
 }
@@ -125,7 +135,7 @@ private fun VideoSurface(player: Player, secure: Boolean, modifier: Modifier) {
 }
 
 @Composable
-private fun Controls(player: Player) {
+private fun Controls(player: Player, onToggle: () -> Unit) {
     val haptics = LocalHapticFeedback.current
     var seeking by remember { mutableStateOf<Float?>(null) }
     val slider = remember { SliderState() }
@@ -162,7 +172,7 @@ private fun Controls(player: Player) {
             FilledIconButton(
                 onClick = {
                     haptics.performHapticFeedback(HapticFeedbackType.ToggleOn)
-                    player.toggle()
+                    onToggle()
                 },
                 modifier = Modifier.size(64.dp),
             ) {

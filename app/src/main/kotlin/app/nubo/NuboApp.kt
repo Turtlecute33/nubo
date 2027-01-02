@@ -19,10 +19,15 @@ import app.nubo.media.FileProvider
 import app.nubo.notes.Notes
 import app.nubo.media.Thumbs
 import app.nubo.net.Http
+import app.nubo.net.Online
 import app.nubo.offline.Offline
 import app.nubo.transfer.Transfers
 import app.nubo.ui.Messenger
+import app.nubo.ui.chat.ChatDrafts
 import app.nubo.ui.links.LinkSessions
+import app.nubo.ui.notes.NoteEditors
+import app.nubo.ui.notes.NoteSearch
+import app.nubo.ui.search.SearchEntries
 import app.nubo.ui.viewer.Viewers
 import app.nubo.work.CameraJob
 import app.nubo.work.CameraStatus
@@ -51,6 +56,7 @@ class NuboApp : Application() {
     private val vault by lazy { Vault() }
     val http by lazy { Http(this) }
     val api by lazy { Api(http) }
+    val online by lazy { Online().also { it.follow(this) } }
     val account by lazy { Account(api, SessionStore(noBackupFilesDir, vault), { java.io.File(noBackupFilesDir, WIPE_MARK).createNewFile() }, ::wipe) }
     val offline by lazy { Offline(this, { account.session?.cacheKey }) }
     val content by lazy { Content(api, offline) }
@@ -77,6 +83,7 @@ class NuboApp : Application() {
         scope.launch(Dispatchers.IO) {
             prefs.load()
             cameraStatus.load()
+            CameraJob.migrate(this@NuboApp, prefs.value.camera)
             account.load()
             // A logout that a process death stopped: finish it before the UI shows (review 74).
             if (account.session == null && java.io.File(noBackupFilesDir, WIPE_MARK).exists()) withContext(Dispatchers.Main) { wipe() }
@@ -116,11 +123,15 @@ class NuboApp : Application() {
         chats.clear()
         Viewers.clear()
         LinkSessions.clear()
+        SearchEntries.clear()
+        NoteEditors.clear()
+        NoteSearch.clear()
+        ChatDrafts.clear()
         withContext(Dispatchers.IO) {
             thumbs.clear()
             offline.clear()
             cacheDir.listFiles()?.forEach { it.deleteRecursively() }
-            java.io.File(noBackupFilesDir, CameraJob.MARK_FILE).delete()
+            CameraJob.forget(this@NuboApp)
             cameraStatus.clear()
         }
         prefs.edit { it.copy(camera = it.camera.copy(enabled = false, folder = null), folderViews = emptyMap()) }

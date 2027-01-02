@@ -60,7 +60,7 @@ interface Transport {
     }
 
     /** The answer is larger than the limit. A new try gets the same answer, so it is not a network error (review 65). */
-    class TooLarge : IOException("The answer from Filen is too large")
+    class TooLarge(text: String = "The answer from Filen is too large") : IOException(text)
 
     companion object {
         const val MAX_BODY = 32 shl 20

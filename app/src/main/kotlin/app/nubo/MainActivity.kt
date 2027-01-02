@@ -73,6 +73,8 @@ class MainActivity : ComponentActivity() {
      */
     private fun take(intent: Intent?) {
         intent ?: return
+        // A start from the recents screen brings the old share or link again.
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         when (intent.action) {
             Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> {
                 val uris = granted(intent).filter(::foreignContent).distinct().take(MAX_SHARED)

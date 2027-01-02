@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -30,12 +32,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
@@ -46,18 +50,18 @@ import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.nubo.api.ApiException
 import app.nubo.app
 import app.nubo.ui.Icons
+import app.nubo.ui.components.PasswordField
 import app.nubo.ui.components.PrivateTextInput
 import app.nubo.ui.components.Toggle
 import app.nubo.ui.components.openLink
 import app.nubo.ui.components.userText
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 /**
@@ -72,14 +76,16 @@ fun LoginScreen() {
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     var email by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    val password = remember { TextFieldState() }
     var code by remember { mutableStateOf("") }
     var needCode by remember { mutableStateOf(false) }
     var shown by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var referral by rememberSaveable { mutableStateOf(true) }
-    val ready = email.contains('@') && password.isNotEmpty() && (!needCode || code.length >= 6) && !busy
+    val ready = email.contains('@') && password.text.isNotEmpty() && (!needCode || code.length >= 6) && !busy
+
+    LaunchedEffect(password) { snapshotFlow { password.text }.drop(1).collect { error = null } }
 
     fun submit() {
         if (!ready) return
@@ -87,8 +93,8 @@ fun LoginScreen() {
         error = null
         scope.launch {
             try {
-                account.login(email, password, code.takeIf { needCode })
-                password = ""
+                account.login(email, password.text.toString(), code.takeIf { needCode })
+                password.clearText()
                 haptics.performHapticFeedback(HapticFeedbackType.Confirm)
             } catch (e: CancellationException) {
                 throw e
@@ -140,21 +146,19 @@ fun LoginScreen() {
                             modifier = Modifier.fillMaxWidth().semantics { contentType = ContentType.EmailAddress + ContentType.Username },
                         )
                         Spacer(Modifier.height(12.dp))
-                        OutlinedTextField(
-                            value = password,
-                            onValueChange = { password = it.take(1024); error = null },
-                            label = { Text("Password") },
-                            singleLine = true,
+                        PasswordField(
+                            password,
+                            "Password",
+                            Modifier.fillMaxWidth().semantics { contentType = ContentType.Password },
                             enabled = !busy && !needCode,
-                            visualTransformation = if (shown) VisualTransformation.None else PasswordVisualTransformation(),
-                            trailingIcon = {
+                            shown = shown,
+                            trailing = {
                                 IconButton(onClick = { shown = !shown }) {
                                     Icon(if (shown) Icons.VisibilityOff else Icons.Visibility, if (shown) "Hide password" else "Show password")
                                 }
                             },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = if (needCode) ImeAction.Next else ImeAction.Go),
-                            keyboardActions = KeyboardActions(onGo = { submit() }),
-                            modifier = Modifier.fillMaxWidth().semantics { contentType = ContentType.Password },
+                            imeAction = ImeAction.Go,
+                            onGo = ::submit,
                         )
                         AnimatedVisibility(needCode) {
                             OutlinedTextField(
@@ -191,7 +195,7 @@ fun LoginScreen() {
                         onClick = {
                             needCode = false
                             code = ""
-                            password = ""
+                            password.clearText()
                             error = null
                         },
                         enabled = !busy,

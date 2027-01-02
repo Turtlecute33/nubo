@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,10 +36,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,11 +54,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
@@ -68,7 +68,6 @@ import app.nubo.app
 import app.nubo.ui.Icons
 import app.nubo.ui.transfers.TransferNotices
 import app.nubo.util.Format
-import kotlinx.coroutines.flow.first
 
 private class TabInfo(val tab: Tab, val label: String, val icon: ImageVector, val selected: ImageVector)
 
@@ -86,11 +85,9 @@ private val allTabs = listOf(
  * another tab shows. Full-screen routes hide the tab bar.
  */
 @Composable
-fun MainScaffold(nav: Navigator) {
+fun MainScaffold(nav: Navigator, snackbar: SnackbarHostState) {
     val app = LocalContext.current.app
     val haptics = LocalHapticFeedback.current
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val snackbar = remember { SnackbarHostState() }
     val holder = rememberSaveableStateHolder()
     val full = nav.current is Route.FullScreen
     // The keyboard covers the tab bar: hide the bar then, so that a screen pads for the keyboard only (review 92).
@@ -107,16 +104,6 @@ fun MainScaffold(nav: Navigator) {
     // Six tabs: only the label of the selected tab, so that the labels do not cut on a narrow phone.
     val labels = tabs.size <= 5
 
-    LaunchedEffect(Unit) {
-        app.messenger.messages.collect { m ->
-            // A message waits while the app is in the background, so that it does not time out unseen. A message
-            // with an action (Undo) stays longer (review 85).
-            lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.STARTED) }
-            val duration = if (m.action != null) SnackbarDuration.Long else SnackbarDuration.Short
-            val result = snackbar.showSnackbar(m.text, m.action, withDismissAction = m.action == null, duration = duration)
-            if (result == SnackbarResult.ActionPerformed) m.onAction?.invoke()
-        }
-    }
     TransferNotices(nav)
 
     // Back on the root of another tab goes to Home; on Home's root the system closes the app.
@@ -129,7 +116,9 @@ fun MainScaffold(nav: Navigator) {
             // The tab bar takes the navigation bar inset: the screens above it must not add it again, or their
             // add button floats too high (review 86).
             Box(Modifier.weight(1f).then(if (!bar) Modifier else Modifier.consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)))) {
-                Crossfade(nav.tab, animationSpec = tabFade, label = "tab") { tab ->
+                // In landscape the navigation bar or a camera hole can be at the side.
+                val sides = if (full) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                Crossfade(nav.tab, sides, animationSpec = tabFade, label = "tab") { tab ->
                     holder.SaveableStateProvider(tab.name) { TabStack(nav, tab) }
                 }
                 TransferPill(
@@ -213,7 +202,8 @@ private fun TransferPill(visible: Boolean, onClick: () -> Unit, modifier: Modifi
                     Icon(if (s.uploads * 2 >= s.active) Icons.ArrowUpward else Icons.ArrowDownward, null, Modifier.size(18.dp))
                 }
                 Spacer(Modifier.width(8.dp))
-                Text("${(s.progress * 100).toInt()}%" + if (s.speed > 0) " · ${Format.speed(s.speed)}" else "", style = MaterialTheme.typography.labelLarge)
+                val text = "${(s.progress * 100).toInt()}%" + if (s.speed > 0) " · ${Format.speed(s.speed)}" else ""
+                Text(text, Modifier.semantics { contentDescription = "Transfers, $text" }, style = MaterialTheme.typography.labelLarge)
             }
         }
     }

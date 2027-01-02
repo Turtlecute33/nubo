@@ -25,7 +25,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -83,8 +85,8 @@ class CameraJob : JobService() {
                     val now = a.prefs.value.camera
                     when {
                         again || !active -> Unit
-                        more -> runNow(a, now)
-                        else -> schedule(a, now)
+                        more -> start(a, now)
+                        else -> waitForMedia(a, now)
                     }
                 }
             }
@@ -102,11 +104,11 @@ class CameraJob : JobService() {
     /**
      * Uploads the pending media in order and moves the mark after each one. A file that cannot be read or has
      * a name that Filen refuses is skipped; any other error stops the run (the job runs again later). Returns
-     * true when more media wait than one run takes.
+     * true when media wait at the end: more than one run takes, or new ones since the start of the run.
      */
     private suspend fun uploadNew(a: NuboApp, settings: CameraUpload, folder: String): Boolean {
         val began = SystemClock.elapsedRealtime()
-        val mark = withContext(Dispatchers.IO) { Mark(a, folder) }
+        val mark = withContext(Dispatchers.IO) { Mark(a, folder, settings.videos) }
         val entries = withContext(Dispatchers.IO) { pending(a, settings, mark).take(MAX_PER_RUN) }
         var good = false
         // The "did not upload" list changed in this run: one notification at the end, with the count then.
@@ -122,14 +124,14 @@ class CameraJob : JobService() {
                 if (mark.spent(entry.id)) {
                     skip(a, entry)
                     listed = true
-                    withContext(Dispatchers.IO) { mark.finish(entry.id, entry.added) }
+                    withContext(Dispatchers.IO) { mark.finish(entry) }
                     continue
                 }
                 // A cloud file with this name: the same photo (same size) is skipped, another file gets a free
                 // name, because an upload with the same name replaces the cloud file (review 9, F-52).
                 val name = a.drive.ops.freeName(folder, entry.name, entry.size)
                 if (name == null) {
-                    withContext(Dispatchers.IO) { mark.finish(entry.id, entry.added) }
+                    withContext(Dispatchers.IO) { mark.finish(entry) }
                     continue
                 }
                 val src = UploadSource(name, entry.mime, entry.modified, entry.taken) {
@@ -173,10 +175,12 @@ class CameraJob : JobService() {
                     skip(a, entry) // a name that Filen refuses
                     listed = true
                 }
-                withContext(Dispatchers.IO) { mark.finish(entry.id, entry.added) }
+                withContext(Dispatchers.IO) { mark.finish(entry) }
             }
-            return entries.size >= MAX_PER_RUN
+            return withContext(Dispatchers.IO) { pending(a, settings, mark).isNotEmpty() }
         } finally {
+            // After a logout the mark is gone: do not write it again (review 40).
+            if (a.account.session != null) withContext(Dispatchers.IO + NonCancellable) { mark.flush() }
             if (listed) {
                 val left = a.cameraStatus.state.value.skipped.size
                 if (left > 0) a.notifier.cameraSkipped(left) else a.notifier.cameraSkippedDone()
@@ -194,6 +198,7 @@ class CameraJob : JobService() {
 
     private class Entry(
         val uri: Uri,
+        val video: Boolean,
         val id: Long,
         val added: Long,
         val name: String,
@@ -204,68 +209,105 @@ class CameraJob : JobService() {
     )
 
     /**
-     * What is done, for one cloud folder (another folder starts empty): the newest DATE_ADDED (s) and the IDs
-     * done in the last [WINDOW_S] before it, and the tries of the item that runs now. No-backup storage.
+     * What is done, for one cloud folder (another folder starts empty), with one [Line] for the photos and one for the
+     * videos, because the user can turn the videos on later. The tries of the item that runs now are in a second small
+     * file. No-backup storage.
      */
-    private class Mark(context: Context, private val folder: String) {
+    private class Mark(context: Context, private val folder: String, videos: Boolean) {
+        /** The newest DATE_ADDED (s) and the IDs done in the last [WINDOW_S] before it. */
+        private class Line(var added: Long = 0, val done: HashMap<Long, Long> = HashMap())
+
         private val file = AtomicFile(File(context.noBackupFilesDir, MARK_FILE))
-        var added = 0L
-            private set
-        private val done = HashMap<Long, Long>()
+        private val tryFile = AtomicFile(File(context.noBackupFilesDir, TRY_FILE))
+        private var photos = Line()
+        private var videos = Line()
         private var tryId = -1L
         private var tries = 0
+        private var saved = SystemClock.elapsedRealtime()
+
+        /** True while the file does not have all of this mark. */
+        private var dirty = false
 
         init {
-            // The base file, not AtomicFile.readFully: that read can delete the file of a write that runs now (the
+            // The base files, not AtomicFile.readFully: that read can delete the file of a write that runs now (the
             // Camera upload screen reads the mark while the job writes it).
             runCatching {
                 val o = JSONObject(file.baseFile.readText())
                 if (o.optString("folder") == folder) {
-                    added = o.optLong("added")
-                    o.optJSONObject("done")?.let { d -> d.keys().forEach { k -> done[k.toLong()] = d.getLong(k) } }
-                    tryId = o.optLong("tryId", -1)
-                    tries = o.optInt("tries")
+                    photos = read(o, "added", "done")
+                    // A file of 0.5.2 or older has one line for both.
+                    dirty = !o.has("addedVideos")
+                    this.videos = if (!dirty) read(o, "addedVideos", "doneVideos") else if (videos) read(o, "added", "done") else Line()
                 }
+            }
+            runCatching {
+                val o = JSONObject(tryFile.baseFile.readText())
+                tryId = o.getLong("id")
+                tries = o.getInt("tries")
             }
         }
 
-        fun isDone(id: Long) = id in done
+        /** Not after now: one photo from a time with a wrong clock must not hide the next ones for ever. */
+        private fun read(o: JSONObject, added: String, done: String) = Line(minOf(o.optLong(added), System.currentTimeMillis() / 1000)).apply {
+            o.optJSONObject(done)?.let { d -> d.keys().forEach { k -> this.done[k.toLong()] = d.getLong(k) } }
+        }
+
+        private fun line(video: Boolean) = if (video) videos else photos
+
+        /** The time of the newest done photo or video, in seconds. */
+        fun added(video: Boolean) = line(video).added
+
+        fun isDone(id: Long, video: Boolean) = id in line(video).done
 
         /** True when [id] had [MAX_TRIES] tries. */
         fun spent(id: Long) = tryId == id && tries >= MAX_TRIES
 
         /** Counts a try of [id]. */
         fun attempt(id: Long) {
-            if (tryId == id) tries++ else {
-                tryId = id
-                tries = 1
-            }
-            save()
+            tries = if (tryId == id) tries + 1 else 1
+            tryId = id
+            saveTries()
         }
 
         fun refund() {
             if (tries > 0) tries--
-            save()
+            saveTries()
         }
 
-        fun finish(id: Long, at: Long) {
-            added = maxOf(added, at)
-            done[id] = at
-            done.entries.removeAll { it.value < added - WINDOW_S }
-            tryId = -1
-            tries = 0
-            save()
+        /**
+         * [entry] is done. The file gets it at most every [SAVE_MS] and at the end of the run ([flush]): a phone with thousands of photos from one day keeps all their IDs. When a process death loses the
+         * last seconds, the next run finds the same names and sizes in the cloud and sends nothing again.
+         */
+        fun finish(entry: Entry) {
+            val line = line(entry.video)
+            line.added = maxOf(line.added, entry.added)
+            line.done[entry.id] = entry.added
+            dirty = true
+            if (SystemClock.elapsedRealtime() - saved > SAVE_MS) flush()
         }
 
-        private fun save() {
-            val o = JSONObject().put("folder", folder).put("added", added).put("tryId", tryId).put("tries", tries)
-                .put("done", JSONObject().apply { done.forEach { (k, v) -> put(k.toString(), v) } })
-            val out = file.startWrite()
+        fun flush() {
+            if (!dirty) return
+            val o = JSONObject().put("folder", folder)
+            for ((line, added, done) in listOf(Triple(photos, "added", "done"), Triple(videos, "addedVideos", "doneVideos"))) {
+                line.done.values.removeAll { it < line.added - WINDOW_S }
+                o.put(added, line.added).put(done, JSONObject().apply { line.done.forEach { (k, v) -> put(k.toString(), v) } })
+            }
+            write(file, o)
+            saved = SystemClock.elapsedRealtime()
+            dirty = false
+            marks.update { it + 1 }
+        }
+
+        private fun saveTries() = write(tryFile, JSONObject().put("id", tryId).put("tries", tries))
+
+        private fun write(to: AtomicFile, o: JSONObject) {
+            val out = to.startWrite()
             try {
                 out.write(o.toString().encodeToByteArray())
-                file.finishWrite(out)
+                to.finishWrite(out)
             } catch (e: Exception) {
-                file.failWrite(out)
+                to.failWrite(out)
                 throw e
             }
         }
@@ -273,6 +315,7 @@ class CameraJob : JobService() {
         companion object {
             const val WINDOW_S = 24 * 3600L
             const val MAX_TRIES = 3
+            const val SAVE_MS = 5_000L
         }
     }
 
@@ -283,42 +326,60 @@ class CameraJob : JobService() {
         /** About 8 min of the 10 min that the system gives a job (review 83). */
         private const val RUN_MS = 8 * 60_000L
 
-        /** The mark file. A logout must delete it with the other account data. */
-        const val MARK_FILE = "camera-mark.json"
+        private const val MARK_FILE = "camera-mark.json"
+        private const val TRY_FILE = "camera-try.json"
+
+        /**
+         * Once at each start of the app, before a job can run: a mark file of 0.5.2 or older gets its line for the
+         * videos now, while the setting for the videos is still the one of its last run.
+         */
+        fun migrate(context: Context, s: CameraUpload) {
+            val folder = s.folder ?: return
+            runCatching { Mark(context, folder, s.videos).flush() }
+        }
+
+        /** Goes up with each write of the mark file: then the count of [waiting] can be another one. */
+        val marks = MutableStateFlow(0)
+
+        /**
+         * Forgets what is done: after a logout, and when the user turns camera upload on again. "All photos" then means
+         * all of them. The files that are in the cloud folder with the same name and size do not upload again.
+         */
+        fun forget(context: Context) = listOf(MARK_FILE, TRY_FILE).forEach { AtomicFile(File(context.noBackupFilesDir, it)).delete() }
 
         fun allowed(context: Context, s: CameraUpload): Boolean =
             context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED &&
                 (!s.videos || context.checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED)
 
         /**
-         * Schedules only when no job is there: at a process start, a schedule() would stop the job that started
-         * the process (review 3).
+         * Starts only when no job is there (a boot, an update, a stopped process): at a process start, a new job would
+         * stop the job that started the process (review 3).
          */
         fun ensure(context: Context, s: CameraUpload) {
             if (s.enabled && s.folder != null && context.getSystemService(JobScheduler::class.java).getPendingJob(ID) != null) return
-            schedule(context, s)
+            start(context, s)
         }
 
-        /** Schedules the next run for the next media change; cancels when camera upload is off. */
-        fun schedule(context: Context, s: CameraUpload) {
-            val js = context.getSystemService(JobScheduler::class.java)
-            if (!s.enabled || s.folder == null) return js.cancel(ID)
+        /**
+         * After a change of the settings or the access: runs as soon as there is an allowed network, for the media that
+         * wait already; the run then waits for new media. Cancels when camera upload is off.
+         */
+        fun start(context: Context, s: CameraUpload) = schedule(context, s) { }
+
+        /** The next run comes with the next media change. */
+        private fun waitForMedia(context: Context, s: CameraUpload) = schedule(context, s) {
             val flags = JobInfo.TriggerContentUri.FLAG_NOTIFY_FOR_DESCENDANTS
-            val info = JobInfo.Builder(ID, ComponentName(context, CameraJob::class.java))
-                .addTriggerContentUri(JobInfo.TriggerContentUri(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, flags))
-                .apply { if (s.videos) addTriggerContentUri(JobInfo.TriggerContentUri(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, flags)) }
-                .setTriggerContentUpdateDelay(5_000)
-                .setTriggerContentMaxDelay(60_000)
-                .setRequiredNetworkType(if (s.unmeteredOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
-                .build()
-            runCatching { js.schedule(info) }
+            addTriggerContentUri(JobInfo.TriggerContentUri(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, flags))
+            if (s.videos) addTriggerContentUri(JobInfo.TriggerContentUri(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, flags))
+            setTriggerContentUpdateDelay(5_000)
+            setTriggerContentMaxDelay(60_000)
         }
 
-        /** Runs once now (after the user turns camera upload on), on the allowed network. */
-        fun runNow(context: Context, s: CameraUpload) {
-            if (!s.enabled || s.folder == null) return
+        private fun schedule(context: Context, s: CameraUpload, trigger: JobInfo.Builder.() -> Unit) {
+            if (!s.enabled || s.folder == null) return cancel(context)
             val info = JobInfo.Builder(ID, ComponentName(context, CameraJob::class.java))
                 .setRequiredNetworkType(if (s.unmeteredOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
+                .apply(trigger)
                 .build()
             runCatching { context.getSystemService(JobScheduler::class.java).schedule(info) }
         }
@@ -332,7 +393,7 @@ class CameraJob : JobService() {
         fun waiting(context: Context, s: CameraUpload): Int {
             val folder = s.folder
             if (!s.enabled || folder == null || !allowed(context, s)) return 0
-            return runCatching { pending(context, s, Mark(context, folder)).size }.getOrDefault(0)
+            return runCatching { pending(context, s, Mark(context, folder, s.videos)).size }.getOrDefault(0)
         }
 
         /**
@@ -342,10 +403,9 @@ class CameraJob : JobService() {
          */
         private fun pending(context: Context, s: CameraUpload, mark: Mark): List<Entry> {
             val collections = buildList {
-                add(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL))
-                if (s.videos) add(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL))
+                add(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL) to false)
+                if (s.videos) add(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL) to true)
             }
-            val since = maxOf(s.since / 1000, mark.added - Mark.WINDOW_S)
             val cols = arrayOf(
                 MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATE_ADDED, MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.DATE_TAKEN,
@@ -353,15 +413,16 @@ class CameraJob : JobService() {
             )
             val where = "${MediaStore.MediaColumns.DATE_ADDED} >= ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE 'DCIM/%'"
             val out = ArrayList<Entry>()
-            for (collection in collections) {
+            for ((collection, video) in collections) {
+                val since = maxOf(s.since / 1000, mark.added(video) - Mark.WINDOW_S)
                 context.contentResolver.query(collection, cols, where, arrayOf(since.toString()), null)?.use { c ->
                     while (c.moveToNext()) {
                         val id = c.getLong(0)
                         val added = c.getLong(1)
-                        if (mark.isDone(id)) continue
+                        if (mark.isDone(id, video)) continue
                         val name = c.getString(2)?.substringAfterLast('/') ?: continue
                         out += Entry(
-                            ContentUris.withAppendedId(collection, id), id, added, name,
+                            ContentUris.withAppendedId(collection, id), video, id, added, name,
                             c.getString(3) ?: FileType.mime(name), c.getLong(4) * 1000, if (c.isNull(5)) 0 else c.getLong(5),
                             if (c.isNull(6)) -1 else c.getLong(6),
                         )

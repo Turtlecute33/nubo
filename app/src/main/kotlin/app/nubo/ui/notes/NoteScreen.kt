@@ -12,14 +12,12 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -69,13 +67,15 @@ import app.nubo.ui.components.NameDialog
 import app.nubo.ui.components.PrivateTextInput
 import app.nubo.ui.components.userText
 import app.nubo.ui.nav.LocalNav
+import app.nubo.ui.viewer.textBlocks
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** One checklist row in the editor. */
 @Stable
@@ -88,7 +88,8 @@ internal enum class SaveState { IDLE, SAVING, SAVED, FAILED }
 
 /**
  * The open note: its content, the edits, and the saves. A save runs a short time after the last edit, when the
- * app goes to the background, and when the editor closes. Saves run in the app scope, one at a time. DESIGN §12.
+ * app goes to the background, and when the editor closes. Saves run in the app scope, one at a time. [NoteEditors]
+ * keeps the editor until its text is on the server. DESIGN §12.
  */
 @Stable
 internal class NoteEditor(private val app: NuboApp, private val uuid: String) {
@@ -111,19 +112,34 @@ internal class NoteEditor(private val app: NuboApp, private val uuid: String) {
     /** The row that gets the focus next. */
     var focus by mutableStateOf<Long?>(null)
 
-    /** The content as the server gave it: rich text and unknown types show it read-only. */
-    var raw by mutableStateOf("")
+    /** Rich text and unknown types, read only: the text only, in blocks for a lazy list. */
+    var blocks by mutableStateOf<List<String>>(emptyList())
         private set
+
+    /** True while the text of the editor changes for another reason than the user: a conflict or a new type. */
+    private var busy by mutableStateOf(false)
+
+    /** The screens that show this editor: 0 or 1, and 2 for a moment in a rotation. */
+    private var screens = 0
 
     /** The server text that the edits start from: a save stops when the server has other text (N-69). */
     private var base = ""
 
     /** [current] right after the load or the last save: a save runs only when the text is different. */
     private var clean = ""
+
+    /** The texts of the last saves with no good answer: the server can have one of them (then it is no conflict). */
+    private var sent = emptyList<String>()
+
+    /** True after a save, until the list of notes knows it. */
+    private var announce = false
     private val saves = Mutex()
+
+    /** True while a save waits for [saves]. */
+    private var waiting = false
     private var nextId = 0L
 
-    val editable: Boolean get() = loaded && note?.editable == true && type in NoteType.writable
+    val editable: Boolean get() = loaded && !busy && note?.editable == true && type in NoteType.writable
 
     suspend fun load() {
         error = null
@@ -141,19 +157,66 @@ internal class NoteEditor(private val app: NuboApp, private val uuid: String) {
     /** Reads the note flags and title again after a menu action; a new type loads the content again. */
     suspend fun watch(): Nothing = app.notes.changed.collect {
         val n = runCatching { app.notes.list().firstOrNull { it.uuid == uuid } }.getOrNull() ?: return@collect
-        val retype = loaded && n.type != type
         note = n
-        if (retype) saves.withLock { runCatching { show(app.notes.content(n)) } }
+        if (loaded && n.type != type) saves.withLock {
+            // The edits first: they then find the new type, which is a conflict, and go to a new note.
+            push()
+            if (n.type != type && state != SaveState.FAILED) runCatching { replace { show(app.notes.content(n)) } }
+        }
+    }
+
+    /** Runs [block], which puts another text into the editor. The user cannot type meanwhile. */
+    private suspend fun replace(block: suspend () -> Unit) {
+        busy = true
+        try {
+            block()
+        } finally {
+            busy = false
+        }
     }
 
     /** The content in the server format of [type]. */
     fun current(): String = when (type) {
         NoteType.CHECKLIST -> NoteText.writeChecklist(rows.map { Check(it.field.text.toString().replace('\n', ' '), it.done) })
         NoteType.TEXT, NoteType.MD, NoteType.CODE -> body.text.toString()
-        else -> raw
+        else -> clean // read only
     }
 
-    fun save(): Job = app.scope.launch { saves.withLock { push() } }
+    fun open() {
+        screens++
+        // An editor that waited for its save: the list can have a new title or a new state of the note.
+        app.notes.find(uuid)?.let { note = it }
+    }
+
+    /** The screen goes away: the last save, and then the editor. */
+    fun close() {
+        screens--
+        save()
+    }
+
+    /** After each edit: "Saved" is not true any more. */
+    fun edited() {
+        if (state == SaveState.SAVED && current() != clean) state = SaveState.IDLE
+    }
+
+    fun save() {
+        // A save that waits for its turn takes the newest text: one is enough.
+        if (waiting) return
+        waiting = true
+        app.scope.launch {
+            saves.withLock {
+                waiting = false
+                push()
+            }
+            // With no screen, the editor goes when the server has its text. The text tells this, not [state]: the next
+            // save can run already. After a failed save, the editor and its text wait for the user.
+            if (screens == 0 && (!loaded || current() == clean)) {
+                if (announce) app.notes.announce()
+                announce = false
+                NoteEditors.remove(uuid, this@NoteEditor)
+            }
+        }
+    }
 
     /** Saves the edits first, so that the type change converts the newest text. */
     fun changeType(to: NoteType) {
@@ -163,9 +226,11 @@ internal class NoteEditor(private val app: NuboApp, private val uuid: String) {
                 val n = note ?: return@withLock
                 if (state == SaveState.FAILED) return@withLock
                 try {
-                    app.notes.changeType(n, to)
-                    note = n.copy(type = to)
-                    show(app.notes.content(n))
+                    replace {
+                        app.notes.changeType(n, to)
+                        note = n.copy(type = to)
+                        show(app.notes.content(n))
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -187,17 +252,24 @@ internal class NoteEditor(private val app: NuboApp, private val uuid: String) {
         if (rows.isEmpty()) addRow(null)
     }
 
-    private fun show(c: NoteContent) {
-        type = c.type ?: note?.type
+    private suspend fun show(c: NoteContent) {
+        val to = c.type ?: note?.type
+        // Not on the main thread: a note can have a million characters.
+        val checks = if (to == NoteType.CHECKLIST) withContext(Dispatchers.Default) { NoteText.rows(c.text) } else emptyList()
+        val parts = if (to in NoteType.writable) emptyList() else withContext(Dispatchers.Default) { textBlocks(if (to == NoteType.RICH) NoteText.plain(c.text) else c.text) }
+        type = to
         base = c.text
-        raw = c.text
-        if (type == NoteType.CHECKLIST) {
+        sent = emptyList()
+        blocks = parts
+        clean = c.text
+        if (to == NoteType.CHECKLIST) {
             rows.clear()
-            NoteText.parseChecklist(c.text).ifEmpty { listOf(Check("", false)) }.forEach { rows += CheckRow(nextId++, it.text, it.done) }
-        } else {
+            checks.forEach { rows += CheckRow(nextId++, it.text, it.done) }
+        } else if (to in NoteType.writable) {
             body.setTextAndPlaceCursorAtEnd(c.text)
         }
         clean = current()
+        if (state == SaveState.FAILED) state = SaveState.IDLE
     }
 
     private suspend fun push() {
@@ -205,18 +277,29 @@ internal class NoteEditor(private val app: NuboApp, private val uuid: String) {
         val t = type ?: return
         if (!editable) return
         val text = current()
-        if (text == clean) return
+        if (text == clean) {
+            // The user took the edit back that did not save.
+            if (state == SaveState.FAILED) state = SaveState.IDLE
+            return
+        }
         state = SaveState.SAVING
+        val known = (sent + base).toSet()
+        sent = (sent + text).distinct().takeLast(4)
         try {
-            app.notes.save(n, t, text, base)
+            app.notes.save(n, t, text, known)
+            sent = emptyList()
             base = text
             clean = text
-            state = SaveState.SAVED
+            announce = true
+            state = if (current() == clean) SaveState.SAVED else SaveState.IDLE
         } catch (c: NoteConflict) {
-            // Keep both (N-69): this text goes to a new note, and the editor shows the text of the other device.
+            // Keep both (N-69): this text goes to a new note, and the editor shows the text of the other device. The
+            // text now, with what the user typed during the save.
             try {
-                app.notes.create(NoteText.cut(n.title.ifBlank { "Untitled" }, 240) + " (conflict)", t, text)
-                show(c.remote)
+                replace {
+                    app.notes.create(NoteText.cut(n.title.ifBlank { "Untitled" }, 240) + " (conflict)", t, current())
+                    show(c.remote)
+                }
                 state = SaveState.SAVED
                 app.messenger.show("The note changed on another device. Your text is in a new note.")
             } catch (e: CancellationException) {
@@ -234,24 +317,45 @@ internal class NoteEditor(private val app: NuboApp, private val uuid: String) {
     }
 }
 
+/**
+ * The editors of the open notes, and of the notes whose text did not get to the server yet: a rotation, the app lock or
+ * Back must not lose it. In memory only, like all note text (DESIGN §6). Main thread.
+ */
+internal object NoteEditors {
+    private val map = HashMap<String, NoteEditor>()
+
+    fun get(app: NuboApp, uuid: String): NoteEditor = map.getOrPut(uuid) { NoteEditor(app, uuid) }
+
+    fun remove(uuid: String, editor: NoteEditor) {
+        map.remove(uuid, editor)
+    }
+
+    /** At logout. */
+    fun clear() = map.clear()
+}
+
 /** A note: text, Markdown and code in one text field; a checklist as rows; rich text read-only. */
 @Composable
 fun NoteScreen(uuid: String) {
     val app = LocalContext.current.app
     val nav = LocalNav.current
-    val editor = remember(uuid) { NoteEditor(app, uuid) }
+    val editor = remember(uuid) { NoteEditors.get(app, uuid) }
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     LaunchedEffect(editor) { if (!editor.loaded) editor.load() }
     LaunchedEffect(editor) {
         snapshotFlow { editor.current() }.collectLatest {
+            editor.edited()
             delay(SAVE_DELAY_MS)
             editor.save()
         }
     }
     LaunchedEffect(editor) { editor.watch() }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { editor.save() }
-    DisposableEffect(editor) { onDispose { editor.save() } }
+    DisposableEffect(editor) {
+        editor.open()
+        onDispose { editor.close() }
+    }
     val note = editor.note
 
     Scaffold(
@@ -278,13 +382,13 @@ fun NoteScreen(uuid: String) {
                 !editor.loaded -> LoadingBox(Modifier.fillMaxSize())
                 editor.type == NoteType.CHECKLIST -> Checklist(editor)
                 editor.type == NoteType.TEXT || editor.type == NoteType.MD || editor.type == NoteType.CODE -> TextBody(editor)
-                else -> ReadOnly(editor.raw, editor.type)
+                else -> ReadOnly(editor.blocks)
             }
         }
     }
     if (menu && note != null) NoteMenu(note, onOpen = null, onDeleted = nav::back, changeType = editor::changeType) { menu = false }
     if (renaming && note != null) {
-        NameDialog("Rename note", note.title, "Rename", { t -> app.act { app.notes.rename(note, t) } }, { renaming = false }, valid = ::validTitle)
+        NameDialog("Rename note", note.title, "Rename", { t -> app.act { app.notes.rename(note, t) } }, { renaming = false }, problem = { if (validTitle(it)) null else "" })
     }
 }
 
@@ -378,10 +482,11 @@ private fun CheckItem(editor: NoteEditor, row: CheckRow, modifier: Modifier) {
 
 /** Rich text and unknown types: the text only, never the HTML (N-93). The top bar tells that the note is read only. */
 @Composable
-private fun ReadOnly(raw: String, type: NoteType?) {
-    val text = remember(raw, type) { if (type == NoteType.RICH) NoteText.plain(raw) else raw }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp)) {
-        SelectionContainer { Text(text, style = MaterialTheme.typography.bodyLarge) }
+private fun ReadOnly(blocks: List<String>) {
+    SelectionContainer {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)) {
+            items(blocks.size, key = { it }) { Text(blocks[it], style = MaterialTheme.typography.bodyLarge) }
+        }
     }
 }
 

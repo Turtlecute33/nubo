@@ -264,7 +264,8 @@ F-30 API key and session:
   `/v3/login`, public-link visitor calls and `/v3/health`. Also send it on ingest uploads.
   Do NOT send it to egest (S-TS `client.ts:363-366` deletes it; Rust uses its unauthenticated
   client for chunk downloads, `api/download.rs`).
-- Invalid key: `status:false, code:"api_key_not_found"` → log the user out locally.
+- Invalid key: `status:false, code:"api_key_not_found"` → log the user out locally. The same code comes for a refused
+  share (F-78): ask with another call first. The official mobile app asks `GET /v3/chat/unread`, Nubo `/v3/user/info`.
 - No SDK has a logout or key-revoke endpoint. TS `logout()` only clears local state
   (S-TS `index.ts` `logout`). Session lifetime is not documented. VERIFY.
 - rclone docs: after a password change, the saved API key must be removed and the user must
@@ -709,7 +710,12 @@ F-78 Sharing with another Filen user. S-RS `connect/mod.rs:1293-1400`,
 - Plaintext must be at most 382 bytes (F-27). Long names with a long hash and key can pass the
   limit. Keep metadata compact (no spaces in JSON). VERIFY what official clients do on overflow.
 - Rust's current API shares only with accounts in the user's contact list (contacts module).
-  The endpoint itself takes an e-mail address.
+  The endpoint itself takes an e-mail address. All official apps let the user pick a contact; none takes a typed
+  address (checked 2027-01-02).
+- Live check 2027-01-02 (test account): for an address with no account, `/v3/user/publicKey` gives a made-up key, the
+  same one each time, so it cannot tell if an account exists. `/v3/item/share` then answers
+  `api_key_not_found`, and the API key stays valid. The own address gives `invalid_params`. An address with an account
+  that is not a contact was not checked; a user report (issue 1) shows the same answer.
 - Remove: `/v3/item/shared/out/remove`, `/v3/item/shared/in/remove` (bodies not checked here).
 - Old TS react-native sharer encoded the plaintext as Latin-1 by mistake; Rust has a fallback
   decoder (`fs/meta_recovery.rs`). Decrypt shared metadata as UTF-8, then try Latin-1.

@@ -53,8 +53,9 @@ class Offline(context: Context, private val cacheKey: () -> DataKey?) : ChunkSou
             val array = JSONArray(key.decrypt(index.readFully().decodeToString()))
             (0 until array.length()).map { Item.fromJson(array.getJSONObject(it)) }.associateByTo(LinkedHashMap()) { it.uuid }
         }.getOrDefault(LinkedHashMap())
-        // Downloads that a process death stopped. No add runs yet: each add reads the index first.
-        dir.listFiles { f -> f.name.endsWith(TMP) }?.forEach { it.deleteRecursively() }
+        // Downloads that a process death stopped, and copies that did not get into the index. No add runs yet: each
+        // add reads the index first.
+        dir.listFiles { f -> f.isDirectory && f.name !in entries }?.forEach { it.deleteRecursively() }
         loaded = true
         publish()
     }
@@ -113,6 +114,15 @@ class Offline(context: Context, private val cacheKey: () -> DataKey?) : ChunkSou
         } finally {
             adding.remove(item.uuid)
         }
+    }
+
+    /** Changes the index entry of [uuid] (a new name, folder or star). False when the file is not offline. */
+    suspend fun change(uuid: String, change: (Item) -> Item): Boolean = mutex.withLock {
+        read()
+        val old = entries[uuid] ?: return@withLock false
+        entries[uuid] = change(old)
+        save()
+        true
     }
 
     suspend fun remove(uuid: String) = mutex.withLock {

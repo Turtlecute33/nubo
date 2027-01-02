@@ -28,6 +28,14 @@ class RulesTest {
     }
 
     @Test
+    fun numberedNames() {
+        assertEquals("photo.jpg", Ops.numbered("photo.jpg", ""))
+        assertEquals("photo (2).jpg", Ops.numbered("photo.jpg", "2"))
+        assertEquals("README (1)", Ops.numbered("README", "1"))
+        assertEquals(".env (1)", Ops.numbered(".env", "1"))
+    }
+
+    @Test
     fun timestampsInSecondsOrMilliseconds() {
         val now = System.currentTimeMillis()
         assertEquals(now, Decode.ms(now))

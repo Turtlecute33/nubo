@@ -93,6 +93,27 @@ class NotesTest {
     }
 
     @Test
+    fun aChecklistWithNoListKeepsItsText() {
+        // The official apps change the type of a note and keep its content (N-53).
+        assertEquals("one\ntwo < 3", NoteText.convert("one\ntwo < 3", NoteType.CHECKLIST, NoteType.TEXT))
+        assertEquals("one\ntwo", NoteText.convert("<p>one</p><p>two</p>", NoteType.CHECKLIST, NoteType.MD))
+        assertEquals(listOf(Check("one", false), Check("two < 3", false)), NoteText.rows("one\n\ntwo < 3"))
+        assertEquals(listOf(Check("one", false), Check("a & b", false)), NoteText.rows("<p>one</p><p>a &amp; b</p>"))
+        assertEquals(listOf(Check("", false)), NoteText.rows(""))
+        assertEquals(listOf(Check("x", true)), NoteText.rows("""<ul data-checked="true"><li>x</li></ul>"""))
+    }
+
+    @Test
+    fun aHostileNoteDoesNotBlock() {
+        val bad = "<".repeat(300_000) + "<li".repeat(100_000)
+        val ms = kotlin.system.measureTimeMillis {
+            NoteText.parseChecklist(bad)
+            NoteText.plain(bad)
+        }
+        assertTrue(ms < 3_000, "$ms ms")
+    }
+
+    @Test
     fun richTextAsPlainText() {
         assertEquals("Title\n\nA & B\n• one\n• two", NoteText.plain("<h1>Title</h1><p><br></p><p>A &amp; B</p><ul><li>one</li><li>two</li></ul>"))
         assertEquals("x", NoteText.plain("<script>x</script>"))

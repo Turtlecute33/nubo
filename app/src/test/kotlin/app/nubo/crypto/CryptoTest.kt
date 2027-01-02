@@ -27,7 +27,7 @@ class CryptoTest {
         val second = MasterKey(k("SECOND_KEY").encodeToByteArray())
         assertEquals(meta, first.decrypt(k("V2_META_FIRST_KEY")))
         assertFailsWith<GeneralSecurityException> { first.decrypt(k("V2_META_SECOND_KEY")) }
-        val ring = Keyring(2, listOf(first, second), null, Keyring.privateKey(Bytes.unb64(k("KEY_A_PKCS8"))), k("KEY_A_SPKI"))
+        val ring = Keyring(2, listOf(first, second), null, Keyring.privateKey(Bytes.unb64(k("KEY_A_PKCS8"))))
         assertEquals(meta, ring.decryptMeta(k("V2_META_SECOND_KEY")))
         assertEquals(meta, ring.decryptMeta(k("V1_META_SECOND_KEY")))
         // The last good key goes first for `002`; the other keys are still tried (review P-02).
@@ -99,22 +99,25 @@ class CryptoTest {
     @Test
     fun nameHashes() {
         assertEquals("455f3194ec552fbc452397fc4d6676427fe1bb96", Names.v2Hash("docs".encodeToByteArray()))
-        val ringA = Keyring(3, emptyList(), DataKey(ByteArray(32)), Keyring.privateKey(Bytes.unb64(k("KEY_A_PKCS8"))), k("KEY_A_SPKI"))
-        val ringB = Keyring(3, emptyList(), DataKey(ByteArray(32)), Keyring.privateKey(Bytes.unb64(k("KEY_B_PKCS8"))), k("KEY_B_SPKI"))
+        val ringA = Keyring(3, emptyList(), DataKey(ByteArray(32)), Keyring.privateKey(Bytes.unb64(k("KEY_A_PKCS8"))))
+        val ringB = Keyring(3, emptyList(), DataKey(ByteArray(32)), Keyring.privateKey(Bytes.unb64(k("KEY_B_PKCS8"))))
         assertEquals(k("KEY_A_HMAC_DOCS"), ringA.hashName("Docs"))
         assertEquals(k("KEY_B_HMAC_DOCS"), ringB.hashName("docs"))
         assertEquals(k("KEY_A_HMAC_EMPTY"), Names.hmac(ringA.hmacKey, ByteArray(0)))
-        val ring2 = Keyring(2, listOf(MasterKey("x".encodeToByteArray())), null, ringA.privateKey, k("KEY_A_SPKI"))
+        val ring2 = Keyring(2, listOf(MasterKey("x".encodeToByteArray())), null, ringA.privateKey)
         assertEquals("455f3194ec552fbc452397fc4d6676427fe1bb96", ring2.hashName("Docs"))
     }
 
     @Test
     fun rsa() {
-        val ringA = Keyring(3, emptyList(), DataKey(ByteArray(32)), Keyring.privateKey(Bytes.unb64(k("KEY_A_PKCS8"))), k("KEY_A_SPKI"))
-        val ringB = Keyring(3, emptyList(), DataKey(ByteArray(32)), Keyring.privateKey(Bytes.unb64(k("KEY_B_PKCS8"))), k("KEY_B_SPKI"))
-        assertEquals("filen", ringA.decryptShared(k("RSA_FILEN")))
-        assertEquals("filen", ringB.decryptShared(k("RSA_FILEN_KEY_B")))
-        assertEquals("hello ✓", ringA.decryptShared(Keyring.encryptFor(k("KEY_A_SPKI"), "hello ✓")))
+        val ringA = Keyring(3, emptyList(), DataKey(ByteArray(32)), Keyring.privateKey(Bytes.unb64(k("KEY_A_PKCS8"))))
+        val ringB = Keyring(3, emptyList(), DataKey(ByteArray(32)), Keyring.privateKey(Bytes.unb64(k("KEY_B_PKCS8"))))
+        assertEquals("filen", ringA.decryptSharedBytes(k("RSA_FILEN")).decodeToString())
+        assertEquals("filen", ringB.decryptSharedBytes(k("RSA_FILEN_KEY_B")).decodeToString())
+        assertEquals("hello ✓", ringA.decryptSharedBytes(Keyring.encryptFor(k("KEY_A_SPKI"), "hello ✓")).decodeToString())
+        // The own public key comes from the private key, not from the server: a bad server could give its own.
+        assertEquals(k("KEY_A_SPKI"), ringA.publicKey)
+        assertEquals(k("KEY_B_SPKI"), ringB.publicKey)
         // Shared metadata: a real U+FFFD is valid UTF-8 and is not read again as Latin-1 (that is for invalid bytes).
         assertEquals("report \uFFFD.txt", app.nubo.drive.Drive.shared(ringA, Keyring.encryptFor(k("KEY_A_SPKI"), "report \uFFFD.txt")))
     }
@@ -132,7 +135,6 @@ class CryptoTest {
             listOf(MasterKey(k("FIRST_KEY").encodeToByteArray()), MasterKey(k("SECOND_KEY").encodeToByteArray())),
             null,
             Keyring.privateKey(Bytes.unb64(k("KEY_A_PKCS8"))),
-            k("KEY_A_SPKI"),
         )
         val back = Keyring.fromJson(org.json.JSONObject(ring.toJson().toString()))
         assertEquals(meta, back.decryptMeta(k("V2_META_SECOND_KEY")))

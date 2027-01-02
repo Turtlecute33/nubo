@@ -71,6 +71,7 @@ import app.nubo.ui.me.rememberUsage
 import app.nubo.ui.nav.LocalNav
 import app.nubo.ui.nav.Route
 import app.nubo.ui.nav.Tab
+import app.nubo.ui.search.SearchEntries
 import app.nubo.ui.theme.AppTheme
 import app.nubo.util.Format
 import java.util.Calendar
@@ -90,7 +91,7 @@ fun HomeScreen() {
     val usage = usageModel.usage
     var linkDialog by remember { mutableStateOf(false) }
     val reload = {
-        recents.refresh()
+        recents.refresh(pull = true)
         usageModel.load(force = true)
     }
     val list = recents.items
@@ -129,7 +130,7 @@ fun HomeScreen() {
             item(key = "top") {
                 Column(Modifier.statusBarsPadding().padding(horizontal = 16.dp)) {
                     Spacer(Modifier.height(12.dp))
-                    SearchPill(email, onClick = { nav.go(Route.Search) }, onAvatar = { nav.select(Tab.ME) })
+                    SearchPill(email, onClick = { nav.go(Route.Search(SearchEntries.new())) }, onAvatar = { nav.select(Tab.ME) })
                     Spacer(Modifier.height(24.dp))
                     Text(greeting(), style = MaterialTheme.typography.headlineMedium)
                 }

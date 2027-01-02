@@ -22,7 +22,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Optional app lock (strong biometric or the screen lock). -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
-    <!-- Hides the overlays of other apps while the login screen shows (a normal permission). -->
+    <!-- Hides the overlays of other apps above all windows of Nubo (a normal permission). -->
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
 
     <application
@@ -63,6 +63,19 @@
                 <data android:scheme="https" />
                 <data android:host="app.filen.io" />
                 <data android:host="drive.filen.io" />
+                <!-- Only the file and folder links, in both forms: other pages of these hosts stay in the browser. -->
+                <uri-relative-filter-group>
+                    <data android:pathPrefix="/d/" />
+                </uri-relative-filter-group>
+                <uri-relative-filter-group>
+                    <data android:pathPrefix="/f/" />
+                </uri-relative-filter-group>
+                <uri-relative-filter-group>
+                    <data android:fragmentPrefix="/d/" />
+                </uri-relative-filter-group>
+                <uri-relative-filter-group>
+                    <data android:fragmentPrefix="/f/" />
+                </uri-relative-filter-group>
             </intent-filter>
         </activity>
 

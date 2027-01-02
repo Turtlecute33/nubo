@@ -46,13 +46,13 @@ class Navigator : ViewModel() {
     val current: Route get() = backStack.last()
 
     /**
-     * Opens [route] in the current tab. A route that is on top already does not open twice, and a viewer does
-     * not open over a viewer: the second tap of a double tap comes while the first viewer opens (review 89).
+     * Opens [route] in the current tab. A route that is on top already does not open twice, and a viewer or a search
+     * does not open over another one: the second tap of a double tap comes while the first one opens (review 89).
      */
     fun go(route: Route) {
         val stack = stacks.getValue(tab)
         val top = stack.last()
-        if (top != route && !(route is Route.Viewer && top is Route.Viewer)) stack += route
+        if (top != route && !(route is Route.Viewer && top is Route.Viewer) && !(route is Route.Search && top is Route.Search)) stack += route
     }
 
     /** Opens [route] above the root of [tab]. */

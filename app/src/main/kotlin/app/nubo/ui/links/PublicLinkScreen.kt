@@ -12,21 +12,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -35,13 +31,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -57,7 +50,7 @@ import app.nubo.ui.Icons
 import app.nubo.ui.components.EmptyState
 import app.nubo.ui.components.IconAction
 import app.nubo.ui.components.LoadingBox
-import app.nubo.ui.components.PrivateTextInput
+import app.nubo.ui.components.PasswordField
 import app.nubo.ui.components.userText
 import app.nubo.ui.nav.LocalNav
 import app.nubo.ui.nav.Navigator
@@ -88,12 +81,13 @@ fun PublicLinkScreen(link: Links.Parsed, onClose: () -> Unit) {
     var opened by session::opened
     val stack = session.stack
     var needPassword by remember(link.uuid, link.key) { mutableStateOf(false) }
-    var password by remember(link.uuid, link.key) { mutableStateOf("") }
+    val password = remember(link.uuid, link.key) { TextFieldState() }
     var error by remember(link.uuid, link.key) { mutableStateOf<String?>(null) }
     var attempt by remember(link.uuid, link.key) { mutableIntStateOf(0) }
     var busy by remember(link.uuid, link.key) { mutableStateOf(true) }
-    // Logged out: the viewer of this screen, with a navigator of its own so that its Back only closes it.
-    var overlay by remember { mutableStateOf<Route.Viewer?>(null) }
+    // Logged out: the viewer of this screen, with a navigator of its own so that its Back only closes it. In the
+    // session, so that it stays open after a rotation.
+    var overlay by session::viewer
     val chooser = remember { Debounce() }
     // The list state of each folder of the link: Up shows the parent at its own scroll place (review 97).
     val folders = rememberSaveableStateHolder()
@@ -105,7 +99,7 @@ fun PublicLinkScreen(link: Links.Parsed, onClose: () -> Unit) {
         }
         busy = true
         try {
-            val result = app.links.open(link, password.takeIf { needPassword && it.isNotEmpty() })
+            val result = app.links.open(link, password.text.toString().takeIf { needPassword && it.isNotEmpty() })
             opened = result
             if (result is Opened.Folder) {
                 stack.clear()
@@ -113,7 +107,7 @@ fun PublicLinkScreen(link: Links.Parsed, onClose: () -> Unit) {
             }
             error = null
             needPassword = false
-            password = ""
+            password.clearText()
         } catch (e: CancellationException) {
             throw e
         } catch (_: PasswordNeeded) {
@@ -147,12 +141,6 @@ fun PublicLinkScreen(link: Links.Parsed, onClose: () -> Unit) {
         if (stack.size > 1) stack.removeAt(stack.lastIndex) else onClose()
     }
 
-    val snackbar = remember { SnackbarHostState() }
-    if (!loggedIn) {
-        // No tab scaffold (and no snackbar host) while logged out: show the app messages here.
-        LaunchedEffect(Unit) { app.messenger.messages.collect { snackbar.showSnackbar(it.text, withDismissAction = true) } }
-    }
-
     Scaffold(
         topBar = {
             val title = when (val o = opened) {
@@ -168,7 +156,6 @@ fun PublicLinkScreen(link: Links.Parsed, onClose: () -> Unit) {
                 },
             )
         },
-        snackbarHost = { SnackbarHost(snackbar) },
     ) { pad ->
         Box(Modifier.fillMaxSize().padding(pad)) {
             when (val o = opened) {
@@ -189,7 +176,6 @@ fun PublicLinkScreen(link: Links.Parsed, onClose: () -> Unit) {
                 null -> when {
                     needPassword -> PasswordForm(
                         password = password,
-                        onPassword = { password = it; error = null },
                         error = error,
                         busy = busy,
                         onOpen = { attempt++ },
@@ -215,28 +201,23 @@ fun PublicLinkScreen(link: Links.Parsed, onClose: () -> Unit) {
 }
 
 @Composable
-private fun PasswordForm(password: String, onPassword: (String) -> Unit, error: String?, busy: Boolean, onOpen: () -> Unit) {
-    val ready = password.isNotEmpty() && !busy
+private fun PasswordForm(password: TextFieldState, error: String?, busy: Boolean, onOpen: () -> Unit) {
+    val ready = password.text.isNotEmpty() && !busy
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         EmptyState(Icons.Lock, "This link has a password")
-        PrivateTextInput {
-            OutlinedTextField(
-                value = password,
-                onValueChange = { onPassword(it.take(256)) },
-                label = { Text("Link password") },
-                singleLine = true,
-                enabled = !busy,
-                isError = error != null,
-                supportingText = error?.let { { Text(it) } },
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Go),
-                keyboardActions = KeyboardActions(onGo = { if (ready) onOpen() }),
-                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
-            )
-        }
+        PasswordField(
+            password,
+            "Link password",
+            Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+            enabled = !busy,
+            error = error != null,
+            support = error,
+            imeAction = ImeAction.Go,
+            onGo = { if (ready) onOpen() },
+        )
         Spacer(Modifier.height(16.dp))
         Button(onClick = onOpen, enabled = ready, modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().height(52.dp)) {
             if (busy) LoadingIndicator(Modifier.size(26.dp), color = MaterialTheme.colorScheme.onPrimary) else Text("Open")
@@ -249,6 +230,9 @@ private fun PasswordForm(password: String, onPassword: (String) -> Unit, error: 
 internal class LinkSession {
     var opened by mutableStateOf<Opened?>(null)
     val stack = mutableStateListOf<Item>()
+
+    /** The viewer over the link screen while logged out. */
+    var viewer by mutableStateOf<Route.Viewer?>(null)
 }
 
 /** The last [MAX] open links of this process. Memory only; the key of a link never goes to the disk. */

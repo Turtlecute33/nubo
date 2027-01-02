@@ -15,6 +15,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -42,6 +44,7 @@ import app.nubo.ui.components.ItemRow
 import app.nubo.ui.components.LoadingBox
 import app.nubo.ui.components.NameDialog
 import app.nubo.ui.components.userText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /** Folders by name. */
@@ -65,12 +68,15 @@ fun FolderPicker(
     val (uuid, name) = path.last()
     val folder = rememberFolder(Listing.Dir(uuid))
     val scope = rememberCoroutineScope()
+    // The picker is a window above the app: the snackbar of the app is not visible here.
+    val snackbar = remember { SnackbarHostState() }
     var creating by remember { mutableStateOf(false) }
     val states = rememberSaveableStateHolder()
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         BackHandler { if (path.size > 1) path.removeAt(path.lastIndex) else onDismiss() }
         Scaffold(
+            snackbarHost = { SnackbarHost(snackbar) },
             topBar = {
                 TopAppBar(
                     title = {
@@ -96,7 +102,7 @@ fun FolderPicker(
                 states.SaveableStateProvider(uuid) {
                     val folders = rememberSorted(remember(folder.items) { folder.items?.filter { it.folder && it.uuid !in exclude } }, ByName)
                     when {
-                        folder.items == null && folder.error != null -> ErrorState(folder.error.orEmpty(), folder::refresh, Modifier.fillMaxSize())
+                        folder.items == null && folder.error != null -> ErrorState(folder.error.orEmpty(), { folder.refresh() }, Modifier.fillMaxSize())
                         folder.items == null -> LoadingBox(Modifier.fillMaxSize())
                         folders == null -> Unit // The first sort runs (one frame).
                         folders.isEmpty() -> EmptyState(Icons.Folder, "No folders here", Modifier.fillMaxSize())
@@ -112,10 +118,16 @@ fun FolderPicker(
         }
         if (creating) {
             NameDialog("New folder", "", "Create", { n ->
-                scope.launch {
-                    runCatching { app.drive.ops.createFolder(uuid, n) }
-                        .onSuccess { path += it.uuid to it.name }
-                        .onFailure { app.messenger.show(userText(it)) }
+                // The app scope: closing the picker does not stop the write.
+                app.scope.launch {
+                    try {
+                        val made = app.drive.ops.createFolder(uuid, n)
+                        if (path.last().first == uuid) path += made.uuid to made.name
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        scope.launch { snackbar.showSnackbar(userText(e)) }
+                    }
                 }
             }, { creating = false })
         }

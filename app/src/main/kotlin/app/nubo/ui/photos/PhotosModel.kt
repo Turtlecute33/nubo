@@ -140,12 +140,13 @@ class PhotosModel(private val app: NuboApp, private val scope: CoroutineScope) {
         if (uuid != null) load(uuid, read = false)
     }
 
-    fun refresh() {
-        load(folder ?: return, read = true)
+    /** [pull]: the user asked for it, so a failure shows a message also when the old photos stay on the screen. */
+    fun refresh(pull: Boolean = false) {
+        load(folder ?: return, read = true, pull)
     }
 
     /** [read]: read the tree from the server, also when the last read is fresh (pull to refresh, a change). */
-    private fun load(uuid: String, read: Boolean) {
+    private fun load(uuid: String, read: Boolean, pull: Boolean = false) {
         job?.cancel()
         job = scope.launch {
             try {
@@ -163,6 +164,7 @@ class PhotosModel(private val app: NuboApp, private val scope: CoroutineScope) {
                 throw e
             } catch (e: Exception) {
                 error = userText(e)
+                if (pull && media != null) app.messenger.show(userText(e))
             } finally {
                 // A cancelled read ends while the next read runs: only the last read clears the flag (review 96).
                 if (job === coroutineContext.job) refreshing = false

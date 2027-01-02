@@ -35,7 +35,7 @@ internal class SearchIndex private constructor(val items: List<Item>, private va
     }
 
     /** "Drive" and the folder names down to [parent]; only the last [PATH_PARTS] when the path is deep. */
-    private fun path(parent: String): String {
+    fun path(parent: String): String {
         val parts = ArrayList<String>()
         var uuid = parent
         // The depth limit also stops a loop in bad server data.

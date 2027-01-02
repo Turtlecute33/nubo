@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Point
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -27,6 +28,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
@@ -90,8 +93,15 @@ class DocsProvider : DocumentsProvider() {
     override fun openDocumentThumbnail(documentId: String, sizeHint: Point?, signal: CancellationSignal?): AssetFileDescriptor {
         val app = check()
         val item = item(app, documentId)?.takeIf { app.thumbs.supports(it) } ?: throw FileNotFoundException("No thumbnail")
+        // The picker cancels the thumbnails that the user scrolled past: each can be a download of 25 MB.
+        val job = Job()
+        signal?.setOnCancelListener { job.cancel() }
         // The encrypted thumbnail cache of the app; the picker gets the small image through a pipe, not a file.
-        val bitmap = runBlocking { app.thumbs.get(item) }?.asAndroidBitmap() ?: throw FileNotFoundException("No thumbnail")
+        val bitmap = try {
+            runBlocking(job) { app.thumbs.get(item) }?.asAndroidBitmap()
+        } catch (_: CancellationException) {
+            throw OperationCanceledException()
+        } ?: throw FileNotFoundException("No thumbnail")
         val bytes = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray()
         val (read, write) = ParcelFileDescriptor.createPipe()
         // A thread: the pipe buffer can be smaller than the image, and the picker reads only after this returns.

@@ -17,6 +17,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -99,7 +100,9 @@ internal fun Modifier.zoomable(
                 val event = awaitPointerEvent()
                 if (event.changes.any { it.isConsumed }) break
                 if (event.changes.size > 1 || oneFingerPan && state.zoomed) {
-                    state.change(event.calculateCentroid(useCurrent = false), event.calculateZoom(), event.calculatePan(), size)
+                    // When the last finger goes up there is no centroid: its NaN would stay in the offset for ever.
+                    val centroid = event.calculateCentroid(useCurrent = false)
+                    if (centroid.isSpecified) state.change(centroid, event.calculateZoom(), event.calculatePan(), size)
                     event.changes.forEach { if (it.positionChanged()) it.consume() }
                 }
             } while (event.changes.any { it.pressed })

@@ -133,7 +133,7 @@ private const val GCM = "AES/GCM/NoPadding"
  */
 private val decryptors: ThreadLocal<Cipher> = ThreadLocal.withInitial { Cipher.getInstance(GCM) }
 
-private fun decryptor(key: SecretKeySpec, spec: GCMParameterSpec): Cipher = decryptors.get().apply { init(Cipher.DECRYPT_MODE, key, spec) }
+private fun decryptor(key: SecretKeySpec, spec: GCMParameterSpec): Cipher = checkNotNull(decryptors.get()).apply { init(Cipher.DECRYPT_MODE, key, spec) }
 
 /** Every decrypt failure is a [GeneralSecurityException], also bad base64 or hex. */
 private inline fun <T> guard(block: () -> T): T = try {

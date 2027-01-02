@@ -1,5 +1,6 @@
 package app.nubo.api
 
+import app.nubo.crypto.Bytes
 import app.nubo.crypto.DataKey
 import app.nubo.crypto.Kdf
 import app.nubo.crypto.Keyring
@@ -34,16 +35,21 @@ class Auth(private val api: Api) {
                 else -> throw ApiException("unsupported_auth_version", 0)
             }
         }
-        val login = api.post(
-            "/v3/login",
-            JSONObject()
-                .put("email", mail)
-                .put("password", derived.password)
-                .put("twoFactorCode", code?.filter(Char::isLetterOrDigit)?.ifEmpty { null } ?: NO_CODE)
-                .put("authVersion", version),
-            // Logins are rate limited (research F-24, F-87): never send one again by itself.
-            retry = false,
-        )
+        val login = try {
+            api.post(
+                "/v3/login",
+                JSONObject()
+                    .put("email", mail)
+                    .put("password", derived.password)
+                    .put("twoFactorCode", code?.filter(Char::isLetterOrDigit)?.ifEmpty { null } ?: NO_CODE)
+                    .put("authVersion", version),
+                // Logins are rate limited (research F-24, F-87): never send one again by itself.
+                retry = false,
+            )
+        } catch (e: ApiException) {
+            // Only here does this code mean wrong login data.
+            throw if (e.code == "invalid_params") ApiException("email_or_password_wrong", e.http) else e
+        }
         val key = login.getString("apiKey")
         val authed = api.withKey(key)
         val ring = keyring(authed, version, derived.key)
@@ -78,7 +84,7 @@ class Auth(private val api: Api) {
         val privateText = if (dek != null) dek.decrypt(pair.getString("privateKey"))
         else masters.firstNotNullOfOrNull { runCatching { it.decrypt(pair.getString("privateKey")) }.getOrNull() }
             ?: throw GeneralSecurityException("Cannot decrypt the private key")
-        Keyring(version, masters, dek, Keyring.privateKey(app.nubo.crypto.Bytes.unb64(privateText)), pair.getString("publicKey"))
+        Keyring(version, masters, dek, Keyring.privateKey(Bytes.unb64(privateText)))
     }
 
     private companion object {

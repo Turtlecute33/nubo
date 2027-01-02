@@ -47,9 +47,9 @@ files. I made Nubo, an unofficial Filen app, to be:
 ## Features
 
 - **Drive**: a list or a grid, with a sort for each folder. Search, new folder, rename, move, trash
-  and restore, favourites and recent files.
+  and restore, favourites, recent files, folder colours and details.
 - **Upload**: files, folders with their subfolders, and files that you share from other apps. A
-  second upload of a folder skips the files that are there.
+  second upload of a folder skips the files that are there. Transfers wait when the network is away.
 - **Photos**: a timeline of a cloud folder, and camera upload of new photos and videos, with an
   option for Wi-Fi only. Its screen shows what waits, what did not upload and why.
 - **Viewers in the app**: images, video, audio, text and PDF.
@@ -60,7 +60,7 @@ files. I made Nubo, an unofficial Filen app, to be:
 - **Chat**: end-to-end encrypted chats with one or more Filen contacts. Reply, edit and delete
   messages, and send or accept contact requests.
 - **Sharing**: public links with an expiry date and a password (Filen needs a paid plan for links),
-  and read-only shares with other Filen users. Public Filen links open with no account.
+  and read-only shares with your Filen contacts. Public Filen links open with no account.
 - **Material 3 Expressive**: your wallpaper colours or the Nubo blue, light, dark and pure black.
 
 ## Limits

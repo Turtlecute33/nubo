@@ -114,7 +114,8 @@ class Chats(private val drive: Drive, private val account: Account) {
         val ring = drive.keys()
         withContext(Dispatchers.Default) {
             rows.objects().mapNotNull { runCatching { conversation(it, me, ring) }.getOrNull() }
-                .filter { it.owner || it.last != null }
+                // A chat with no readable key has no readable last message either: show that it is there.
+                .filter { it.owner || it.key == null || it.last != null }
                 .sortedWith(compareByDescending<Conversation> { it.time }.thenBy { it.uuid })
         }.also { cached = it }
     }
@@ -239,7 +240,8 @@ class Chats(private val drive: Drive, private val account: Account) {
     }
 
     /**
-     * Calls [onChange] while the caller runs: when the chat change counter moves (C-40), and at least each
+     * Calls [onChange] while the caller runs: at the first counter (a message can come before it), when the chat change
+     * counter moves (C-40), and at least each
      * [FALLBACK_MS], because the counter is not proven for every event. The caller runs this only while its screen
      * shows (C-41). Never returns.
      */
@@ -256,7 +258,7 @@ class Chats(private val drive: Drive, private val account: Account) {
                 -1L
             }
             val now = SystemClock.elapsedRealtime()
-            if ((counter >= 0 && last >= 0 && counter != last) || now - at >= FALLBACK_MS) {
+            if ((counter >= 0 && counter != last) || now - at >= FALLBACK_MS) {
                 at = now
                 runCatching { onChange() }.exceptionOrNull()?.let { if (it is CancellationException) throw it }
             }

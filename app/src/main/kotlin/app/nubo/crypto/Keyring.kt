@@ -9,6 +9,7 @@ import java.security.interfaces.RSAPrivateCrtKey
 import java.security.interfaces.RSAPrivateKey
 import java.security.spec.MGF1ParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.RSAPublicKeySpec
 import java.security.spec.X509EncodedKeySpec
 import javax.crypto.Cipher
 import javax.crypto.spec.OAEPParameterSpec
@@ -24,8 +25,6 @@ class Keyring(
     val masterKeys: List<MasterKey>,
     val dek: DataKey?,
     val privateKey: RSAPrivateKey,
-    /** Base64 SPKI DER, as the server gives it. */
-    val publicKey: String,
 ) {
     init {
         require(if (authVersion >= 3) dek != null else masterKeys.isNotEmpty()) { "Missing account key" }
@@ -33,6 +32,15 @@ class Keyring(
 
     /** The format of new metadata and new file keys: 3 for v3 accounts, 2 for older ones. */
     val version: Int = if (authVersion >= 3) 3 else 2
+
+    /**
+     * Base64 SPKI DER, made from [privateKey]. Not the one that the server gives: new note and chat keys are encrypted
+     * with it, so a bad server could give its own key and read them.
+     */
+    val publicKey: String by lazy {
+        val k = privateKey as? RSAPrivateCrtKey ?: throw GeneralSecurityException("Unknown private key format")
+        Bytes.b64(KeyFactory.getInstance("RSA").generatePublic(RSAPublicKeySpec(k.modulus, k.publicExponent)).encoded)
+    }
 
     val hmacKey: ByteArray by lazy {
         val d = (privateKey as? RSAPrivateCrtKey)?.privateExponent ?: privateKey.privateExponent
@@ -73,8 +81,6 @@ class Keyring(
     }
 
     /** Metadata that another user shared with this account: base64 RSA-OAEP-SHA512. */
-    fun decryptShared(text: String): String = decryptSharedBytes(text).decodeToString()
-
     fun decryptSharedBytes(text: String): ByteArray = try {
         Cipher.getInstance(RSA).apply { init(Cipher.DECRYPT_MODE, privateKey, OAEP) }.doFinal(Bytes.unb64(text))
     } catch (e: IllegalArgumentException) {
@@ -86,7 +92,6 @@ class Keyring(
         .put("masterKeys", JSONArray(masterKeys.map { Bytes.b64(it.raw) }))
         .put("dek", dek?.bytes?.hex() ?: "")
         .put("privateKey", Bytes.b64(privateKey.encoded))
-        .put("publicKey", publicKey)
 
     companion object {
         private const val RSA = "RSA/ECB/OAEPPadding"
@@ -99,7 +104,6 @@ class Keyring(
                 masterKeys = masters,
                 dek = o.optString("dek").takeIf { it.isNotEmpty() }?.let { DataKey(it.unhex()) },
                 privateKey = privateKey(Bytes.unb64(o.getString("privateKey"))),
-                publicKey = o.getString("publicKey"),
             )
         }
 

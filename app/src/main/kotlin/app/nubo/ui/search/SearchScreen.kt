@@ -1,6 +1,8 @@
 package app.nubo.ui.search
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,7 +28,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,9 +38,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import app.nubo.NuboApp
 import app.nubo.app
-import app.nubo.data.AccountState
+import app.nubo.drive.Item
 import app.nubo.drive.Listing
 import app.nubo.drive.Tree
 import app.nubo.ui.Icons
@@ -58,9 +58,8 @@ import app.nubo.ui.nav.Tab
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Search by name in the whole drive. The names are encrypted on the server, so the app reads the full tree
@@ -68,13 +67,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * read shows at once (also from the disk after a restart) and an old one is read again behind it (review P-03).
  */
 @Composable
-fun SearchScreen() {
+fun SearchScreen(id: Long) {
     val app = LocalContext.current.app
     val nav = LocalNav.current
     val actions = rememberItemActions()
     val offline by app.offline.uuids.collectAsStateWithLifecycle()
-    // The saved state gets only the entry number; the text stays in memory (reviews 25, 47).
-    val id = rememberSaveable { SearchEntries.new(app) }
+    // The route has only the entry number; the text stays in memory (reviews 25, 47).
     val entry = remember(id) { SearchEntries[id] }
     var tree by remember { mutableStateOf<Tree?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -83,13 +81,13 @@ fun SearchScreen() {
     var pulls by remember { mutableIntStateOf(0) }
     val focus = remember { FocusRequester() }
     val query = entry.query
-    val hits = entry.hits
+    val changes = SearchEntries.changes
     // While a new tree is folded, the last index shows: a refresh does not blank the results.
     val index = SearchEntries.index
 
     DisposableEffect(id) {
         // A result that opens on top keeps the text; Back or a jump to the tab root removes it.
-        onDispose { if (Tab.entries.none { Route.Search in nav.stack(it) }) SearchEntries.remove(id) }
+        onDispose { if (Tab.entries.none { Route.Search(id) in nav.stack(it) }) SearchEntries.remove(id) }
     }
     LaunchedEffect(Unit) { if (entry.query.isEmpty()) focus.requestFocus() }
     LaunchedEffect(error, pulls) {
@@ -107,23 +105,33 @@ fun SearchScreen() {
             // A failed refresh keeps the old results; only a pull tells it.
             if (old == null) error = userText(e) else if (pulls > 0) app.messenger.show(userText(e))
         } finally {
-            refreshing = false
+            // A pull during a read cancels it: the next read has set the flag again (review 96).
+            if (isActive) refreshing = false
         }
     }
     // The names fold once for each tree, not for each key press (review 101).
     LaunchedEffect(tree) {
-        val all = tree?.items ?: return@LaunchedEffect
-        if (SearchEntries.index?.items !== all) SearchEntries.index = withContext(Dispatchers.Default) { SearchIndex.of(all) }
+        val read = tree ?: return@LaunchedEffect
+        if (SearchEntries.index?.items !== read.items) SearchEntries.index = withContext(Dispatchers.Default) { SearchIndex.of(read.items) }
+        // A tree that is older than the last change does not have it yet.
+        if (app.drive.fresh(read, Long.MAX_VALUE)) SearchEntries.changes = emptyMap()
     }
     // A new key press cancels this search, and the search stops soon after (review 101).
     LaunchedEffect(query, index) {
         if (index == null) return@LaunchedEffect
         if (query.isBlank()) {
-            entry.hits = emptyList()
+            entry.hits = null
             return@LaunchedEffect
         }
         delay(150)
         entry.hits = withContext(Dispatchers.Default) { index.find(query, MAX_RESULTS) }
+    }
+
+    // A change of a result shows at once. The tree is old then, and the next search reads it again: a large tree is too
+    // much to read after each change.
+    actions.onChanged = { uuid, item -> SearchEntries.changes += uuid to item }
+    val hits = remember(entry.hits, changes, index) {
+        entry.hits?.mapNotNull { h -> if (h.item.uuid !in changes) h else changes[h.item.uuid]?.let { Hit(it, index?.path(it.parent) ?: h.path) } }
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -163,8 +171,10 @@ fun SearchScreen() {
                     LoadingBox(Modifier.padding(top = 48.dp))
                     Text("Reading your drive…", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
                 }
-                query.isBlank() -> EmptyState(Icons.Search, "Search by name", Modifier.fillMaxSize())
-                hits.isEmpty() -> EmptyState(Icons.Search, "No results", Modifier.fillMaxSize())
+                // The empty states scroll, so that pull to refresh works there too (review 91).
+                query.isBlank() -> EmptyState(Icons.Search, "Search by name", Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
+                hits == null -> Unit // The first search runs (a moment): not "No results" yet.
+                hits.isEmpty() -> EmptyState(Icons.Search, "No results", Modifier.fillMaxSize().verticalScroll(rememberScrollState()))
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
                     items(hits.size, key = { hits[it].item.uuid }) { i ->
                         val hit = hits[i]
@@ -190,12 +200,15 @@ fun SearchScreen() {
 @Stable
 internal class SearchEntry {
     var query by mutableStateOf("")
-    var hits by mutableStateOf(emptyList<Hit>())
+
+    /** Null until the first search for [query] ends. */
+    var hits by mutableStateOf<List<Hit>?>(null)
 }
 
 /**
  * The search entries by number, on the main thread. The saved state holds only the number, so no search text
- * goes into it (review 25), and the text stays while a result is open on top (review 47). Logout clears all.
+ * goes into it (review 25), and the text stays while a result is open on top (review 47). Each search of a back stack
+ * has its own entry. Logout clears all.
  */
 internal object SearchEntries {
     private var next = 1L
@@ -203,21 +216,19 @@ internal object SearchEntries {
         // An entry that left its stack while it did not show (a tab reset) is not removed: keep only a few.
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, SearchEntry>) = size > MAX_ENTRIES
     }
-    private val watching = AtomicBoolean(false)
 
     /** The folded names of the last search tree, for all entries. */
     var index by mutableStateOf<SearchIndex?>(null)
 
-    fun new(app: NuboApp): Long {
-        if (watching.compareAndSet(false, true)) app.scope.launch {
-            app.account.state.collect {
-                if (it !is AccountState.LoggedIn) {
-                    entries.clear()
-                    index = null
-                }
-            }
-        }
-        return next++
+    /** The results that changed after the last tree read, by UUID; null for an item that is gone. */
+    var changes by mutableStateOf<Map<String, Item?>>(emptyMap())
+
+    fun new(): Long = next++
+
+    fun clear() {
+        entries.clear()
+        index = null
+        changes = emptyMap()
     }
 
     operator fun get(id: Long): SearchEntry = entries.getOrPut(id) { SearchEntry() }

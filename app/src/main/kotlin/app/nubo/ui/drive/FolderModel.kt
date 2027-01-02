@@ -22,6 +22,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -43,7 +45,8 @@ class FolderModel(private val app: NuboApp, val listing: Listing, private val sc
      */
     val stale: Boolean get() = items == null || reads.get(listing.toString()) == null
 
-    fun refresh() {
+    /** [pull]: the user asked for it, so a failure shows a message also when the old list stays on the screen. */
+    fun refresh(pull: Boolean = false) {
         job?.cancel()
         // The finally block of a cancelled read runs later: only the newest read clears the flag (review 96).
         val mine = ++generation
@@ -57,14 +60,22 @@ class FolderModel(private val app: NuboApp, val listing: Listing, private val sc
                 throw e
             } catch (e: Exception) {
                 error = userText(e)
+                if (pull && items != null) app.messenger.show(userText(e))
             } finally {
                 if (mine == generation) refreshing = false
             }
         }
     }
 
+    /**
+     * Reads again after a change. Changes that come during the read give one more read at its end: with one read for
+     * each file of a large upload, each read would stop the one before it.
+     */
     suspend fun watch() {
-        app.drive.changed.collect { if (it == null || it == listing) refresh() }
+        app.drive.changed.filter { it == null || it == listing }.conflate().collect {
+            refresh()
+            job?.join()
+        }
     }
 
     private companion object {

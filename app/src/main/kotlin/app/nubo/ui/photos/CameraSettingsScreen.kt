@@ -33,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -82,7 +83,8 @@ fun CameraSettingsScreen() {
     val settings by app.prefs.state.collectAsStateWithLifecycle()
     val cam = settings.camera
     val folderName = rememberFolderName(cam.folder)
-    var waiting by remember { mutableStateOf(Waiting.NONE) }
+    // Saved: the activity can be made again while the permission dialog shows.
+    var waiting by rememberSaveable { mutableStateOf(Waiting.NONE) }
     var askSince by remember { mutableStateOf(false) }
     var noAccess by remember { mutableStateOf<Access?>(null) }
     var picking by remember { mutableStateOf(false) }
@@ -92,10 +94,11 @@ fun CameraSettingsScreen() {
     // The names of the items that did not upload come from MediaStore; the app does not store them. An item that is
     // not on the phone any more leaves the list.
     var skipped by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    // The count of media that wait for upload: read again at each return to the screen and each change of the status.
+    // The count of media that wait for upload: read again at each return to the screen and after each write of the mark.
     var queued by remember { mutableIntStateOf(0) }
     var resumes by remember { mutableIntStateOf(0) }
-    LaunchedEffect(status, cam, allowed, resumes) { queued = withContext(Dispatchers.IO) { CameraJob.waiting(context, cam) } }
+    val marks by CameraJob.marks.collectAsStateWithLifecycle()
+    LaunchedEffect(marks, cam, allowed, resumes) { queued = withContext(Dispatchers.IO) { CameraJob.waiting(context, cam) } }
     LaunchedEffect(status.skipped) {
         val (found, gone) = withContext(Dispatchers.IO) { mediaNames(context, status.skipped) }
         skipped = found
@@ -110,19 +113,23 @@ fun CameraSettingsScreen() {
         val folder = app.prefs.value.camera.folder ?: return
         val uris = skipped.filter { NameRules.problem(it.second) == null }.map { it.first }
         if (uris.isEmpty()) return
-        app.transfers.upload(folder, uris.map { it.toUri() })
+        // The cloud folder can have another file with this name (an older phone): keep both, like camera upload.
+        app.transfers.upload(folder, uris.map { it.toUri() }, keepBoth = true)
         app.notifier.cameraSkippedDone()
         app.scope.launch(Dispatchers.IO) { app.cameraStatus.forget(uris) }
         app.messenger.show(if (uris.size == 1) "1 item is in the transfer queue" else "${uris.size} items are in the transfer queue")
     }
 
     fun checkNow() {
-        CameraJob.runNow(context, app.prefs.value.camera)
+        CameraJob.start(context, app.prefs.value.camera)
         app.messenger.show("Camera upload is checking for new photos")
     }
     // The user can give or take the access in the system settings and come back.
     LifecycleResumeEffect(cam.videos) {
-        allowed = CameraJob.allowed(context, cam)
+        val now = CameraJob.allowed(context, cam)
+        // A run with no access ends with no next job: start again when the access is back.
+        if (now && !allowed) CameraJob.start(context, cam)
+        allowed = now
         resumes++
         onPauseOrDispose {}
     }
@@ -131,7 +138,7 @@ fun CameraSettingsScreen() {
         app.prefs.edit { it.copy(camera = change(it.camera)) }
         val now = app.prefs.value.camera
         allowed = CameraJob.allowed(context, now)
-        CameraJob.schedule(context, now)
+        CameraJob.start(context, now)
     }
 
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -168,9 +175,9 @@ fun CameraSettingsScreen() {
                     next = next.copy(folder = folder.uuid)
                 }
                 val on = next.copy(enabled = true, since = since)
+                withContext(Dispatchers.IO) { CameraJob.forget(app) }
                 app.prefs.edit { it.copy(camera = on) }
-                CameraJob.schedule(app, on)
-                CameraJob.runNow(app, on)
+                CameraJob.start(app, on)
                 allowed = CameraJob.allowed(app, on)
                 haptics.performHapticFeedback(HapticFeedbackType.ToggleOn)
             } catch (e: CancellationException) {
@@ -186,7 +193,7 @@ fun CameraSettingsScreen() {
     Scaffold(
         topBar = { TopAppBar(title = { Text("Camera upload") }, navigationIcon = { IconAction(Icons.ArrowBack, "Back", nav::back) }) },
     ) { pad ->
-        LazyColumn(Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(bottom = 32.dp)) {
+        LazyColumn(Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(bottom = 96.dp)) {
             item(key = "main") {
                 Toggle(
                     Icons.PhotoCamera,
@@ -293,9 +300,8 @@ fun CameraSettingsScreen() {
             onPick = { uuid, name ->
                 PhotoCache.name(uuid, name)
                 apply { it.copy(folder = uuid) }
-                // A new folder ends a "folder is gone" problem; the photos that wait upload now.
+                // A new folder ends a "folder is gone" problem.
                 app.scope.launch(Dispatchers.IO) { app.cameraStatus.resolved() }
-                CameraJob.runNow(context, app.prefs.value.camera)
             },
             onDismiss = { picking = false },
         )

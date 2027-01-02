@@ -26,6 +26,24 @@ class WriteLock(private val api: Api, private val scope: CoroutineScope, private
     private var holders = 0
     private var refresher: Job? = null
 
+    /** Another client holds the lock for longer than [TRIES] seconds. */
+    class Busy : IOException("Another Filen app is writing now. Try again in a minute.")
+
+    /**
+     * [write] for the end of an upload: all its data is on the server already, and a failure would send it all again.
+     * So it waits for another client up to [PATIENCE] times longer. Other writes of this app get their turn between.
+     */
+    suspend fun <T> writeAfterUpload(block: suspend () -> T): T {
+        repeat(PATIENCE - 1) {
+            try {
+                return write(block)
+            } catch (_: Busy) {
+                // The next round waits again.
+            }
+        }
+        return write(block)
+    }
+
     suspend fun <T> write(block: suspend () -> T): T {
         acquire()
         try {
@@ -50,9 +68,11 @@ class WriteLock(private val api: Api, private val scope: CoroutineScope, private
                 }
                 delay(1_000)
             }
-            throw IOException("Another Filen app is writing now. Try again in a minute.")
+            throw Busy()
         } catch (e: Throwable) {
             holders--
+            // A cancel or a lost answer: the server can hold the lock for this app now. Do not keep it for its full lease.
+            if (e !is Busy) withContext(NonCancellable) { runCatching { call("release", retry = false) } }
             throw e
         }
     }
@@ -65,11 +85,12 @@ class WriteLock(private val api: Api, private val scope: CoroutineScope, private
         runCatching { call("release") }
     }
 
-    private suspend fun call(type: String): JSONObject =
-        api.post("/v3/user/lock", JSONObject().put("uuid", id).put("type", type).put("resource", resource))
+    private suspend fun call(type: String, retry: Boolean = true): JSONObject =
+        api.post("/v3/user/lock", JSONObject().put("uuid", id).put("type", type).put("resource", resource), retry)
 
     private companion object {
         const val TRIES = 30
+        const val PATIENCE = 6
         const val REFRESH_MS = 15_000L
     }
 }
